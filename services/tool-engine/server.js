@@ -1,27 +1,44 @@
+require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const { Pool } = require('pg');
 const { createClient } = require('redis');
-const axios = require('axios');
-const dns = require('dns').promises;
 const EventBus = require('../../kernel/events/bus');
 const { EventTypes } = require('../../kernel/events/registry');
 const TenantGuard = require('../../kernel/identity/tenant-guard');
 const TenantDb = require('../../kernel/identity/tenant-db');
+const serviceAuth = require('../../kernel/identity/service-auth');
 const requestLogger = require('../../kernel/identity/request-logger');
-require('dotenv').config();
+const {
+  isPrivateOrRestrictedIp,
+  isSafeWebhookUrl,
+  safeHttpRequest,
+} = require('../../kernel/security/safe-http');
+
+// Fail-closed startup validation (P0-SEC-009 / F-09)
+if (require.main === module) {
+  serviceAuth.validateConfig();
+}
 
 const app = express();
 const PORT = process.env.PORT || 5004;
 
-app.use(cors());
-app.use(express.json());
+const { buildCorsOptions, applyExpressSecurityHeaders } = require('../../kernel/security/cors-options');
+
+applyExpressSecurityHeaders(app);
+app.use(cors(buildCorsOptions()));
+app.use(express.json({ limit: '512kb' }));
 app.use(requestLogger);
 
-// Postgres Connection Pool with retries
+// Postgres Connection Pool tuned for Supavisor :6543 budget (ADR-10)
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_URL?.includes('localhost') ? false : { rejectUnauthorized: false }
+  max: parseInt(process.env.DB_POOL_MAX || '4', 10),
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000,
+  ssl: (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes('localhost') || process.env.DATABASE_URL.includes('127.0.0.1') || process.env.DATABASE_URL.includes('@postgres:') || process.env.DATABASE_URL.includes('@pgbouncer:'))
+    ? false
+    : { rejectUnauthorized: false }
 });
 const tenantDb = new TenantDb(pool);
 
@@ -89,183 +106,27 @@ if (require.main === module) {
   initialize();
 }
 
-function decodeIpv4Octets(str) {
-  if (!str || typeof str !== 'string') return null;
-  const s = str.trim().toLowerCase();
-
-  // 1. Dotted-decimal format: e.g. "127.0.0.1" or "169.254.169.254"
-  const dotMatch = s.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-  if (dotMatch) {
-    const octets = dotMatch.slice(1).map(Number);
-    if (octets.every(o => o <= 255)) {
-      return octets;
-    }
-    return null;
-  }
-
-  // 2. Colon-hex format from WHATWG URL parser or IPv6 hex words: e.g. "7f00:1" or "a9fe:a9fe"
-  const hexMatch = s.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (hexMatch) {
-    const high = parseInt(hexMatch[1], 16);
-    const low = parseInt(hexMatch[2], 16);
-    if (isNaN(high) || isNaN(low) || high > 0xffff || low > 0xffff) return null;
-    const a = (high >> 8) & 0xff;
-    const b = high & 0xff;
-    const c = (low >> 8) & 0xff;
-    const d = low & 0xff;
-    return [a, b, c, d];
-  }
-
-  return null;
-}
-
-function isRestrictedIpv4(a, b, c, d) {
-  if (a > 255 || b > 255 || c > 255 || d > 255) return true;
-  if (a === 0) return true;                          // 0.0.0.0/8 (Current network)
-  if (a === 10) return true;                         // 10.0.0.0/8 (RFC 1918)
-  if (a === 127) return true;                        // 127.0.0.0/8 (Loopback)
-  if (a === 169 && b === 254) return true;           // 169.254.0.0/16 (Link-Local & Cloud Metadata, 169.254.169.254)
-  if (a === 172 && b >= 16 && b <= 31) return true;  // 172.16.0.0/12 (RFC 1918)
-  if (a === 192 && b === 168) return true;          // 192.168.0.0/16 (RFC 1918)
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
-  if (a >= 224) return true;                         // 224.0.0.0/4 (Multicast & Reserved)
-  return false;
-}
-
-function isPrivateOrRestrictedIp(ip) {
-  if (!ip || typeof ip !== 'string') return true;
-  let normalized = ip.toLowerCase().trim().replace(/^\[|\]$/g, '');
-
-  // 1. Direct standard IPv4 dotted-decimal
-  const directIpv4 = decodeIpv4Octets(normalized);
-  if (directIpv4 && normalized.includes('.')) {
-    return isRestrictedIpv4(...directIpv4);
-  }
-
-  // 2. IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
-  // Covers compressed ::ffff: and uncompressed 0:0:0:0:0:ffff:
-  if (
-    normalized.startsWith('::ffff:') ||
-    normalized.startsWith('0:0:0:0:0:ffff:') ||
-    normalized.startsWith('0000:0000:0000:0000:0000:ffff:')
-  ) {
-    const ffffIndex = normalized.indexOf('ffff:');
-    const rest = normalized.slice(ffffIndex + 5);
-    const octets = decodeIpv4Octets(rest);
-    // If an IP starts with ::ffff: and cannot be parsed into 4 valid public octets, fail closed
-    if (!octets) return true;
-    return isRestrictedIpv4(...octets);
-  }
-
-  // 3. IPv4-compatible IPv6 (deprecated, e.g. ::127.0.0.1 or ::7f00:1)
-  if (
-    (normalized.startsWith('::') && !normalized.startsWith('::ffff:')) ||
-    normalized.startsWith('0:0:0:0:0:0:') ||
-    normalized.startsWith('0000:0000:0000:0000:0000:0000:')
-  ) {
-    // ::1 loopback or :: unspecified
-    if (normalized === '::1' || normalized === '::' || /^(0|:)*1$/.test(normalized) || /^[0:]+$/.test(normalized)) {
-      return true;
-    }
-    const rest = normalized.startsWith('::')
-      ? normalized.slice(2)
-      : normalized.replace(/^(?:0000|0):(?:0000|0):(?:0000|0):(?:0000|0):(?:0000|0):(?:0000|0):/, '');
-    const octets = decodeIpv4Octets(rest);
-    if (octets) {
-      if (isRestrictedIpv4(...octets)) return true;
-      // Deprecated IPv4-compatible format is not permitted for outbound webhooks
-      return true;
-    }
-  }
-
-  // 4. IPv6 Loopback, Unspecified, Link-Local, ULA, Multicast, Documentation
-  if (normalized === '::1' || normalized === '::') return true;
-  if (/^(0|:)*1$/.test(normalized) || /^[0:]+$/.test(normalized)) return true;
-  if (normalized.startsWith('fe8') || normalized.startsWith('fe9') || normalized.startsWith('fea') || normalized.startsWith('feb')) return true; // fe80::/10
-  if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true; // fc00::/7
-  if (normalized.startsWith('ff')) return true; // ff00::/8 multicast
-  if (normalized.startsWith('2001:db8:') || normalized.startsWith('2001:0db8:')) return true; // documentation
-
-  return false;
-}
-
-async function isSafeWebhookUrl(urlString) {
-  try {
-    if (!urlString || typeof urlString !== 'string') return false;
-    const parsed = new URL(urlString);
-    if (!['http:', 'https:'].includes(parsed.protocol)) return false;
-    const rawHostname = parsed.hostname.toLowerCase();
-    const cleanHostname = rawHostname.replace(/^\[|\]$/g, '');
-    if (
-      cleanHostname === 'localhost' ||
-      cleanHostname.endsWith('.local') ||
-      cleanHostname.endsWith('.internal') ||
-      cleanHostname === 'metadata.google.internal'
-    ) {
-      return false;
-    }
-    if (isPrivateOrRestrictedIp(cleanHostname)) {
-      return false;
-    }
-    const addresses = await dns.lookup(cleanHostname, { all: true });
-    if (!addresses || addresses.length === 0) return false;
-    for (const addr of addresses) {
-      if (isPrivateOrRestrictedIp(addr.address)) {
-        return false;
-      }
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-// Unified Plugin Execution Interface
+// Unified Socket-Pinned SSRF-Safe Webhook Plugin (P0-SEC-010 / F-10 / ADR-06)
+// Defeats DNS-rebinding TOCTOU, IPv4-mapped IPv6 hex bypasses, and HTTP 302 redirect SSRF.
 class WebhookPlugin {
   async execute(tool, payload) {
-    const isSafe = await isSafeWebhookUrl(tool.webhook_url);
-    if (!isSafe) {
-      throw new Error(`SSRF Blocked: Webhook target URL ${tool.webhook_url} is not permitted.`);
-    }
-
-    const config = {
+    const response = await safeHttpRequest({
       method: tool.method || 'POST',
       url: tool.webhook_url,
       headers: {
         'Content-Type': 'application/json',
-        'User-Agent': 'Markova-Tool-Engine/2.0'
+        'User-Agent': 'Markova-Tool-Engine/2.1',
       },
       data: payload,
-      timeout: 8000 // 8 second timeout
-    };
-
-    const response = await axios(config);
+      timeout: 8000,
+    });
     return response.data;
-  }
-}
-
-class RpaPlugin {
-  async execute(tool, payload) {
-    const jobId = `rpa_job_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
-    const jobData = {
-      job_id: jobId,
-      action_type: tool.action_type || 'web_scrape',
-      data: payload
-    };
-    
-    // Push to RPA queue
-    await redisClient.rPush('rpa_task_queue', JSON.stringify(jobData));
-    
-    // In a real implementation we might poll for the result in rpa_result_queue 
-    // or return a tracking ID and use webhooks. For now, return acknowledging dispatch.
-    return { status: 'dispatched', job_id: jobId, message: 'RPA task queued for execution.' };
   }
 }
 
 const plugins = {
   webhook: new WebhookPlugin(),
-  n8n: new WebhookPlugin(), // n8n behaves like a webhook target endpoint for HTTP trigger nodes
-  rpa: new RpaPlugin()
+  n8n: new WebhookPlugin(),
 };
 
 // Retry Worker/Queue Handler using Redis

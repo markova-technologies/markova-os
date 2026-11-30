@@ -1,16 +1,41 @@
-# Encryption Specification
+# Cryptographic & Key Management Specification
 
-**Reference:** INSA Cryptographic Standards and Algorithms
+**Reference:** INSA Cryptographic Standards & Guidelines — Markova OS V1 (`feat/markova-os-v1-hardening`)
+**Status:** Verified against active V1 implementation (`kernel/identity/secret-vault.js`, `services/orchestrator/crypto.py`, `services/auth-service/jwt-keys.js`, `kernel/identity/service-auth.js`).
 
-## Data at Rest
-- **Database**: PostgreSQL TDE (Transparent Data Encryption) using AES-256-XTS.
-- **Application Level**: Sensitive provider API keys (OpenAI, Twilio, Deepgram) are encrypted using `AES-256-GCM` before being stored in the `provider_configs` table.
+---
 
-## Key Management
-- **Master Key (`ENCRYPTION_KEY`)**: A 32-byte (256-bit) cryptographically secure hex string.
-- **Storage**: Keys are stored in secure environment variables or a KMS (Key Management Service). They are NEVER committed to version control.
-- **Rotation**: Keys must be rotated every 90 days. The platform supports active and legacy decryption keys for zero-downtime rotation.
+## 1. Data at Rest
 
-## Data in Transit
-- All internal and external traffic is secured via TLS 1.3.
-- Internal service-to-service communication is authenticated using HMAC-SHA256 signatures (`x-gateway-sig`).
+### 1.1 Application-Level Tenant Secret Encryption (`LocalVault` v1 Envelope)
+All tenant third-party credentials (AI provider keys, telephony credentials, webhook signing secrets, tool headers, and platform operator TOTP seeds) are encrypted at the application layer before PostgreSQL persistence using a cross-language byte-identical envelope implemented in both Node.js (`kernel/identity/secret-vault.js`) and Python (`services/orchestrator/crypto.py`):
+
+- **Cipher:** `AES-256-GCM` (Authenticated Encryption with Associated Data; 12-byte CSPRNG IV per encryption, 16-byte GCM authentication tag).
+- **Per-Tenant Key Derivation:** `HKDF-SHA256(ikm=VAULT_MASTER_KEY, salt="markova-vault-v1", info="tenant:<company_id>", length=32)`. Cryptographically prevents cross-tenant decryption (mismatched `company_id` fails GCM tag verification).
+- **Storage Format:** `v1:gcm:<iv_b64>:<tag_b64>:<ciphertext_b64>`.
+- **Write-Only API Masking:** All `GET` endpoints return masked suffixes (`••••<last4>`) and reject/ignore masked placeholders on `PATCH`/`PUT` to prevent accidental overwrite.
+- **Fail-Closed Startup:** Services refuse to fall back to plaintext storage when `VAULT_MASTER_KEY` (64 hex chars / 256-bit minimum) is unset.
+
+### 1.2 Credentials, Passwords & Session Tokens
+- **User & Operator Passwords:** Hashed with `bcrypt` (`cost = 12`) in `services/auth-service/server.js` and `scripts/bootstrap-platform-admin.js`.
+- **Refresh Tokens & Invitations:** Stored strictly as `SHA-256` hex digests (`sessions.refresh_token_hash`, `invitations.token_hash` — migration `024_unified_hybrid_identity.sql`), never plaintext. Refresh tokens rotate on every use with family-ID replay theft revocation.
+- **Tenant API Keys (`mk_live_*` / `mk_test_*`):** Stored strictly as `SHA-256` digests (`tenant_api_keys.key_hash`).
+
+### 1.3 Infrastructure Storage Encryption
+- **Cloud SaaS Deployment:** Managed PostgreSQL disk encryption provided by cloud database host (AES-256 volume encryption).
+- **Sovereign On-Premise Deployment:** Deployed onto host-level LUKS / dm-crypt AES-256-XTS encrypted volumes managed by the hosting institution.
+
+---
+
+## 2. Data in Transit
+
+- **External Web & API Traffic:** HTTPS / TLS 1.3 enforced at edge reverse proxy (Cloudflare / Nginx / Caddy) with `Strict-Transport-Security: max-age=31536000; includeSubDomains; preload` (`services/api-gateway/src/main.ts`).
+- **Edge-to-Origin:** Cloudflare Authenticated Origin Pulls (mTLS) between edge and `api-gateway` / `orchestrator` in Cloud SaaS mode.
+- **FreeSWITCH / SIP Voice Transport (Option A):** Bidirectional `WSS` (`mod_audio_fork`) over TLS 1.3 with per-call `HMAC-SHA256` authentication and 60-second replay window (`infrastructure/telephony/freeswitch/config/scripts/ai_agent_handler.lua` & `services/orchestrator/main.py:/ws/fs-stream/{call_uuid}`).
+- **Internal Service-to-Service Mesh:** All 7 V1 services run on private non-public networking (`internal: true` Docker mesh or Render Private Services) AND enforce fail-closed `HMAC-SHA256` (`x-service-auth` & `x-gateway-sig`) using `SERVICE_AUTH_SECRET` (`>= 32` chars, 60-second replay window, dual-key rotation via `SERVICE_AUTH_SECRET_PREVIOUS`).
+
+---
+
+## 3. JWT & Identity Signing
+- **Canonical Access Tokens:** Asymmetric `RS256` (RSA-2048) signed exclusively by `auth-service` (`JWT_PRIVATE_KEY_B64`), verified via RFC 7517 `/.well-known/jwks.json` (`kid`-aware key rotation), `15-minute` TTL, strict audience isolation (`aud: "markova-tenant"` vs `aud: "markova-platform-admin"`).
+- **Key Rotation:** Zero-downtime rotation supported for `JWT_PRIVATE_KEY_B64` (multi-`kid` JWKS), `SERVICE_AUTH_SECRET` (`SERVICE_AUTH_SECRET_PREVIOUS`), and legacy ciphertext dual-read in `crypto.py`.

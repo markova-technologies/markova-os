@@ -176,21 +176,53 @@ function cleanup(streamSid: string) {
   activeStreams.delete(streamSid);
 }
 
-// REST: get transcript for a stream session
-app.get('/v1/voice/transcript/:streamSid', (req, res) => {
+// Internal service-auth + tenant scoping guard (remediates F-15 prior to V2 quarantine)
+function requireInternalTenantAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const secret = process.env.SERVICE_AUTH_SECRET;
+  const authHeader = req.headers['x-service-auth'] as string | undefined;
+  const companyId = req.headers['x-company-id'] as string | undefined;
+  if (!secret || !authHeader || !companyId) {
+    return res.status(401).json({ error: 'Unauthorized: internal service auth and tenant context required' });
+  }
+  const parts = authHeader.split(':');
+  if (parts.length !== 3) {
+    return res.status(401).json({ error: 'Unauthorized: malformed service auth header' });
+  }
+  const [caller, ts, providedSig] = parts;
+  if (Math.abs(Date.now() - Number(ts)) > 60000) {
+    return res.status(401).json({ error: 'Unauthorized: expired service auth signature' });
+  }
+  const crypto = require('crypto');
+  const expectedSig = crypto.createHmac('sha256', secret).update(`${caller}:${ts}`).digest('hex');
+  const a = Buffer.from(providedSig, 'hex');
+  const b = Buffer.from(expectedSig, 'hex');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return res.status(401).json({ error: 'Unauthorized: invalid service auth signature' });
+  }
+  return next();
+}
+
+// REST: get transcript for a stream session (strictly tenant-scoped)
+app.get('/v1/voice/transcript/:streamSid', requireInternalTenantAuth, (req, res) => {
+  const companyId = req.headers['x-company-id'] as string;
   const session = activeStreams.get(req.params.streamSid);
-  if (!session) return res.status(404).json({ error: 'Stream not found or already closed' });
+  if (!session || session.companyId !== companyId) {
+    return res.status(404).json({ error: 'Stream not found or already closed' });
+  }
   res.json({ streamSid: req.params.streamSid, transcript: session.transcript });
 });
 
-// REST: list active streams
-app.get('/v1/voice/streams', (req, res) => {
-  const streams = [...activeStreams.keys()].map(sid => ({
-    streamSid: sid,
-    callId: activeStreams.get(sid)!.callId,
-    companyId: activeStreams.get(sid)!.companyId,
-    transcriptLines: activeStreams.get(sid)!.transcript.length,
-  }));
+// REST: list active streams (strictly tenant-scoped)
+app.get('/v1/voice/streams', requireInternalTenantAuth, (req, res) => {
+  const companyId = req.headers['x-company-id'] as string;
+  const streams = [...activeStreams.keys()]
+    .filter(sid => activeStreams.get(sid)!.companyId === companyId)
+    .map(sid => ({
+      streamSid: sid,
+      callId: activeStreams.get(sid)!.callId,
+      companyId: activeStreams.get(sid)!.companyId,
+      transcriptLines: activeStreams.get(sid)!.transcript.length,
+    }));
   res.json({ count: streams.length, streams });
 });
 

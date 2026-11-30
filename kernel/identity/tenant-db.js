@@ -1,41 +1,47 @@
 /**
- * Tenant-Aware Database Wrapper
- * Enforces Row-Level Security (RLS) by wrapping queries in a transaction
- * and setting the `app.current_tenant` local variable.
+ * Tenant-Aware Database Wrapper (P0-DB-004 / F-04 / F-26 / ADR-03)
+ * ──────────────────────────────────────────────────────────────────────────────
+ * Enforces PostgreSQL `FORCE ROW LEVEL SECURITY` safely over Supavisor / PgBouncer
+ * Transaction Pooler (:6543 / :6432):
+ *   - Multi-statement transactions: `BEGIN` -> `set_config('app.current_tenant', $1, true)` -> callback -> `COMMIT`.
+ *   - Single-statement `query()`: 1-RTT transaction-local CTE (`WITH _tenant_ctx AS (SELECT set_config(...)) <sql>`)
+ *     cutting Node DB round-trips from 4 to 1 while remaining transaction-local (`is_local = true`).
  */
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 class TenantDb {
   constructor(pool) {
     this.pool = pool;
   }
 
-  /**
-   * Executes a callback within a tenant-scoped transaction.
-   * RLS policies will be enforced based on the SecurityContext.
-   */
-  async withTenant(securityContext, callback) {
+  _validateTenantId(securityContext) {
     if (!securityContext || (!securityContext.tenantId && !securityContext.isServiceAccount)) {
       throw new Error('TenantDb: Missing valid SecurityContext');
     }
+    if (securityContext.tenantId && !UUID_RE.test(String(securityContext.tenantId))) {
+      throw new Error('TenantDb: tenantId must be a valid UUID');
+    }
+    return securityContext.tenantId ? String(securityContext.tenantId) : null;
+  }
+
+  /**
+   * Executes a multi-statement callback within an explicit tenant-scoped transaction.
+   */
+  async withTenant(securityContext, callback) {
+    const tenantId = this._validateTenantId(securityContext);
 
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-
-      // Only set tenant if we have one (service accounts might bypass RLS or use default)
-      // Use set_config — SET LOCAL does not accept parameterized $1 placeholders.
-      if (securityContext.tenantId) {
-        await client.query("SELECT set_config('app.current_tenant', $1, true)", [
-          securityContext.tenantId
-        ]);
+      if (tenantId) {
+        await client.query("SELECT set_config('app.current_tenant', $1, true)", [tenantId]);
       }
-
-      // Execute the actual query/logic
       const result = await callback(client);
-
       await client.query('COMMIT');
       return result;
     } catch (err) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => {});
       throw err;
     } finally {
       client.release();
@@ -43,12 +49,24 @@ class TenantDb {
   }
 
   /**
-   * Helper for simple single queries
+   * Single-statement helper using a 1-RTT transaction-local CTE when safe,
+   * falling back to `withTenant` for statements that already begin with WITH or multiple statements.
    */
   async query(securityContext, sql, params = []) {
-    return this.withTenant(securityContext, async (client) => {
-      return client.query(sql, params);
-    });
+    const tenantId = this._validateTenantId(securityContext);
+    const trimmed = String(sql || '').trim();
+    const canUseCte =
+      Boolean(tenantId) &&
+      !trimmed.includes(';') &&
+      /^(SELECT|INSERT|UPDATE|DELETE)\b/i.test(trimmed);
+
+    if (canUseCte) {
+      const paramIndex = params.length + 1;
+      const cteSql = `WITH _markova_rls_ctx AS (SELECT set_config('app.current_tenant', $${paramIndex}, true)) ${trimmed}`;
+      return this.pool.query(cteSql, [...params, tenantId]);
+    }
+
+    return this.withTenant(securityContext, (client) => client.query(sql, params));
   }
 }
 

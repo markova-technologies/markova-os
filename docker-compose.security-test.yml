@@ -1,0 +1,403 @@
+# ==============================================================================
+# MARKOVA OS V1 — Isolated Docker Security & Integration Testbed (Option 3 / 5.2)
+# ==============================================================================
+# Profiles:
+#   - minimal (Profile A <= 3.2 GB RAM): postgres + pgbouncer + valkey + wiremock
+#             + webhook-echo-mock + db-migrator + auth-service + tenant-service
+#             + tool-engine + api-gateway
+#   - full    (Profile B/C <= 4.8 GB RAM): Everything in minimal PLUS
+#             agent-builder + knowledge-service + orchestrator
+#
+# Network Guarantees:
+#   1. Host exposure is STRICTLY 127.0.0.1:18000 -> api-gateway:8000 (edge_net).
+#   2. mesh_internal (internal: true): zero external internet egress, zero host ports.
+#   3. egress_mock_net (internal: true): all AI/telephony/webhook traffic routes
+#      exclusively to deterministic local WireMock containers (zero real API bills).
+#
+# Usage:
+#   docker compose -p markova-sec -f docker-compose.security-test.yml --profile minimal up -d --build
+#   docker compose -p markova-sec -f docker-compose.security-test.yml --profile full up -d --build
+#   docker compose -p markova-sec -f docker-compose.security-test.yml down --volumes --remove-orphans
+# ==============================================================================
+
+x-test-env: &test-env
+  NODE_ENV: test
+  AUTH_MODE: local
+  ENABLE_DEMO_AUTH: "false"
+  SERVICE_AUTH_SECRET: ${TEST_SERVICE_AUTH_SECRET:-TEST_ONLY_SERVICE_AUTH_SECRET_0123456789abcdef0123456789abcdef}
+  TELEPHONY_WEBHOOK_SECRET: ${TEST_TELEPHONY_WEBHOOK_SECRET:-TEST_ONLY_TELEPHONY_SECRET_0123456789abcdef0123456789abcdef}
+  VAULT_MASTER_KEY: ${TEST_VAULT_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+  DATABASE_URL: postgres://markova_app:${TEST_APP_DB_PASS:-TEST_ONLY_APP_PASS_9981}@pgbouncer:6432/markova_test?pgbouncer=true
+  REDIS_URL: redis://:${TEST_REDIS_PASS:-TEST_ONLY_REDIS_PASS_7741}@valkey-test:6379/0
+  JWKS_URI: http://auth-service:5001/v1/auth/.well-known/jwks.json
+  JWT_ISSUER: markova-auth
+  DB_POOL_MAX: "4"
+
+services:
+  # ── Backing Infrastructure (Zero Host Ports, Isolated Internal Mesh) ────────
+  postgres-test:
+    image: pgvector/pgvector:pg15
+    profiles: ["minimal", "full"]
+    environment:
+      POSTGRES_USER: markova_migrator
+      POSTGRES_PASSWORD: ${TEST_MIGRATOR_DB_PASS:-TEST_ONLY_MIGRATOR_PASS_8812}
+      POSTGRES_DB: markova_test
+    tmpfs:
+      - /var/lib/postgresql/data:size=512m
+    networks:
+      - mesh_internal
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U markova_migrator -d markova_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.23.1-p3
+    profiles: ["minimal", "full"]
+    environment:
+      DB_HOST: postgres-test
+      DB_PORT: "5432"
+      DB_USER: markova_app
+      DB_PASSWORD: ${TEST_APP_DB_PASS:-TEST_ONLY_APP_PASS_9981}
+      DB_NAME: markova_test
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "200"
+      DEFAULT_POOL_SIZE: "25"
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits
+      AUTH_TYPE: scram-sha-256
+    networks:
+      - mesh_internal
+    depends_on:
+      db-migrator:
+        condition: service_completed_successfully
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 -U markova_app -d markova_test || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  valkey-test:
+    image: valkey/valkey:8-alpine
+    profiles: ["minimal", "full"]
+    command:
+      - valkey-server
+      - --requirepass
+      - ${TEST_REDIS_PASS:-TEST_ONLY_REDIS_PASS_7741}
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - allkeys-lru
+    networks:
+      - mesh_internal
+    deploy:
+      resources:
+        limits:
+          memory: 160M
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli -a ${TEST_REDIS_PASS:-TEST_ONLY_REDIS_PASS_7741} ping | grep -q PONG"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  # ── Deterministic Air-Gapped External Provider & Webhook Mocks ──────────────
+  wiremock-providers:
+    image: wiremock/wiremock:3.9.2-alpine
+    profiles: ["minimal", "full"]
+    command: ["--port", "8080", "--global-response-templating"]
+    volumes:
+      - ./scripts/security/wiremock-mappings:/home/wiremock/mappings:ro
+    networks:
+      - egress_mock_net
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/__admin/health | grep -q healthy"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  webhook-echo-mock:
+    image: wiremock/wiremock:3.9.2-alpine
+    profiles: ["minimal", "full"]
+    command: ["--port", "8081"]
+    volumes:
+      - ./scripts/security/webhook-echo-mappings:/home/wiremock/mappings:ro
+    networks:
+      - egress_mock_net
+    deploy:
+      resources:
+        limits:
+          memory: 96M
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/__admin/health | grep -q healthy"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  # ── Deterministic Cold Migrator (000..027) + Canary Tenant Seeder ───────────
+  db-migrator:
+    image: python:3.11-slim-bookworm
+    profiles: ["minimal", "full"]
+    working_dir: /workspace
+    volumes:
+      - ./infrastructure:/workspace/infrastructure:ro
+      - ./scripts:/workspace/scripts:ro
+      - ./services/orchestrator/crypto.py:/workspace/services/orchestrator/crypto.py:ro
+    environment:
+      DIRECT_DATABASE_URL: postgres://markova_migrator:${TEST_MIGRATOR_DB_PASS:-TEST_ONLY_MIGRATOR_PASS_8812}@postgres-test:5432/markova_test
+      TEST_APP_DB_PASS: ${TEST_APP_DB_PASS:-TEST_ONLY_APP_PASS_9981}
+      VAULT_MASTER_KEY: ${TEST_VAULT_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      TEST_ONLY_TOTP_SEED: ${TEST_ONLY_TOTP_SEED:-JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP}
+    command: >
+      sh -c "pip install --no-cache-dir -q psycopg2-binary cryptography bcrypt &&
+             python scripts/migrate.py &&
+             python scripts/security/seed-test-tenants.py"
+    networks:
+      - mesh_internal
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  # ── Core V1 Services (Profile A: minimal + Profile B/C: full) ───────────────
+  auth-service:
+    build:
+      context: .
+      dockerfile: services/auth-service/Dockerfile
+    profiles: ["minimal", "full"]
+    environment:
+      <<: *test-env
+      PORT: "5001"
+      JWT_ACCESS_EXPIRY: 15m
+      JWT_REFRESH_EXPIRY_DAYS: "7"
+      FRONTEND_URL: http://127.0.0.1:18000
+    networks:
+      - mesh_internal
+      - egress_mock_net
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      valkey-test:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5001/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  tenant-service:
+    build:
+      context: .
+      dockerfile: services/tenant-service/Dockerfile
+    profiles: ["minimal", "full"]
+    environment:
+      <<: *test-env
+      PORT: "5002"
+    networks:
+      - mesh_internal
+      - egress_mock_net
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      auth-service:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5002/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  tool-engine:
+    build:
+      context: .
+      dockerfile: services/tool-engine/Dockerfile
+    profiles: ["minimal", "full"]
+    environment:
+      <<: *test-env
+      PORT: "5004"
+    networks:
+      - mesh_internal
+      - egress_mock_net
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      auth-service:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5004/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ── Full AI & RAG Services (Profile B/C: full) ──────────────────────────────
+  agent-builder:
+    build:
+      context: .
+      dockerfile: services/agent-builder/Dockerfile
+    profiles: ["full"]
+    environment:
+      <<: *test-env
+      PORT: "5003"
+    networks:
+      - mesh_internal
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      auth-service:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5003/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  knowledge-service:
+    build:
+      context: .
+      dockerfile: services/knowledge-service/Dockerfile
+    profiles: ["full"]
+    environment:
+      <<: *test-env
+      PORT: "5006"
+      OPENAI_API_KEY: sk-TEST_ONLY_WIREMOCK_EMBEDDINGS
+      OPENAI_BASE_URL: http://wiremock-providers:8080/v1
+      DB_POOL_MAX_SIZE: "4"
+    networks:
+      - mesh_internal
+      - egress_mock_net
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      wiremock-providers:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:5006/health')\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  orchestrator:
+    build:
+      context: .
+      dockerfile: services/orchestrator/Dockerfile
+    profiles: ["full"]
+    environment:
+      <<: *test-env
+      PORT: "6000"
+      KNOWLEDGE_SERVICE_URL: http://knowledge-service:5006
+      TOOL_ENGINE_URL: http://tool-engine:5004
+      OPENAI_API_KEY: sk-TEST_ONLY_WIREMOCK_OPENAI
+      OPENAI_BASE_URL: http://wiremock-providers:8080/v1
+      GROQ_API_KEY: gsk_TEST_ONLY_WIREMOCK_GROQ
+      DB_POOL_MAX_SIZE: "8"
+      FINOPS_ENFORCE_HARD_CUTOFF: "true"
+      ENABLE_CAMPAIGN_DIALER: "false"
+    networks:
+      - mesh_internal
+      - egress_mock_net
+    depends_on:
+      pgbouncer:
+        condition: service_healthy
+      valkey-test:
+        condition: service_healthy
+      knowledge-service:
+        condition: service_healthy
+      tool-engine:
+        condition: service_healthy
+      wiremock-providers:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:6000/health')\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ── Single Loopback Entrypoint (127.0.0.1:18000 ONLY) ───────────────────────
+  api-gateway:
+    build:
+      context: .
+      dockerfile: services/api-gateway/Dockerfile
+    profiles: ["minimal", "full"]
+    ports:
+      - "127.0.0.1:18000:8000"
+    environment:
+      <<: *test-env
+      PORT: "8000"
+      AUTH_SERVICE_URL: http://auth-service:5001
+      TENANT_SERVICE_URL: http://tenant-service:5002
+      AGENT_BUILDER_URL: http://agent-builder:5003
+      TOOL_ENGINE_URL: http://tool-engine:5004
+      KNOWLEDGE_SERVICE_URL: http://knowledge-service:5006
+      ORCHESTRATOR_URL: http://orchestrator:6000
+      CLOUDFLARE_ACCESS_JWKS_URI: http://wiremock-providers:8080/cdn-cgi/access/certs
+      CLOUDFLARE_ACCESS_AUD: TEST_ONLY_CF_ACCESS_AUD
+    networks:
+      - edge_net
+      - mesh_internal
+      - egress_mock_net
+    depends_on:
+      auth-service:
+        condition: service_healthy
+      tenant-service:
+        condition: service_healthy
+      tool-engine:
+        condition: service_healthy
+      valkey-test:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8000/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+networks:
+  edge_net:
+    driver: bridge
+  mesh_internal:
+    driver: bridge
+    internal: true
+  egress_mock_net:
+    driver: bridge
+    internal: true

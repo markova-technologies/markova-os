@@ -1,0 +1,47 @@
+{
+  "mappings": [
+    {
+      "name": "legitimate-webhook-ok",
+      "request": {
+        "method": "POST",
+        "urlPath": "/ok"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "status": "shipped",
+          "order_id": "ORD-9001"
+        }
+      }
+    },
+    {
+      "name": "ssrf-302-metadata-trap",
+      "request": {
+        "method": "ANY",
+        "urlPath": "/redirect-metadata"
+      },
+      "response": {
+        "status": 302,
+        "headers": {
+          "Location": "http://169.254.169.254/latest/meta-data/iam/security-credentials/"
+        }
+      }
+    },
+    {
+      "name": "ssrf-302-loopback-trap",
+      "request": {
+        "method": "ANY",
+        "urlPath": "/redirect-loopback"
+      },
+      "response": {
+        "status": 302,
+        "headers": {
+          "Location": "http://127.0.0.1:5001/health"
+        }
+      }
+    }
+  ]
+}

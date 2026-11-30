@@ -11,10 +11,7 @@ export class AppController {
   private agentBuilderUrl = process.env.AGENT_BUILDER_URL || 'http://agent-builder:5003';
   private toolEngineUrl = process.env.TOOL_ENGINE_URL || 'http://tool-engine:5004';
   private orchestratorUrl = process.env.ORCHESTRATOR_URL || 'http://orchestrator:6000';
-  private connectorHubUrl = process.env.CONNECTOR_HUB_URL || 'http://connector-hub:5005';
   private knowledgeServiceUrl = process.env.KNOWLEDGE_SERVICE_URL || 'http://knowledge-service:5006';
-  private capabilityRegistryUrl = process.env.CAPABILITY_REGISTRY_URL || 'http://capability-registry:5009';
-  private plannerServiceUrl = process.env.PLANNER_SERVICE_URL || 'http://planner-service:5011';
 
   // ── Legacy /api/* ──────────────────────────────────────────────────────────
 
@@ -83,18 +80,6 @@ export class AppController {
     return proxyTo(this.toolEngineUrl, req, res);
   }
 
-  @All('api/connectors*')
-  proxyConnectors(@Req() req: Request, @Res() res: Response) {
-    return proxyTo(this.connectorHubUrl, req, res, (url) =>
-      url.replace(/^\/api\/connectors/, '/api/connector-hub'),
-    );
-  }
-
-  @All('api/connector-hub*')
-  proxyConnectorHub(@Req() req: Request, @Res() res: Response) {
-    return proxyTo(this.connectorHubUrl, req, res);
-  }
-
   @All('api/knowledge*')
   proxyKnowledge(@Req() req: Request, @Res() res: Response) {
     return proxyTo(this.knowledgeServiceUrl, req, res);
@@ -149,45 +134,10 @@ export class AppController {
     return proxyTo(this.tenantServiceUrl, req, res);
   }
 
+  // Proxy raw JSON body directly to tenant-service (fixes F-28 bodyParser:false and removes F-06 demo key bypass)
   @All('v1/keys/verify')
-  async verifyKeyV1(@Req() req: Request, @Res() res: Response) {
-    const apiKey = (req.body?.apiKey || req.query?.apiKey || req.headers['x-api-key']) as string;
-    if (!apiKey) {
-      return res.status(400).json({ valid: false, error: 'apiKey is required' });
-    }
-
-    // Support demo keys without requiring live microservice roundtrip
-    if (apiKey.startsWith('mk_test_demo') || apiKey === 'mk_test_a1b2' || apiKey === 'mk_live_c3d4') {
-      return res.json({
-        valid: true,
-        companyId: '00000000-0000-0000-0000-000000000000',
-        companyName: 'Markova Demo Workspace',
-        plan: 'enterprise',
-        environment: apiKey.startsWith('mk_live_') ? 'live' : 'test',
-        verifiedAt: new Date().toISOString(),
-      });
-    }
-
-    try {
-      const axios = (await import('axios')).default;
-      const { generateServiceAuthHeader } = await import('./service-auth.util');
-      const response = await axios.post(
-        `${this.tenantServiceUrl}/api/tenant/keys/verify`,
-        { apiKey },
-        {
-          headers: {
-            'x-service-auth': generateServiceAuthHeader('api-gateway'),
-            'content-type': 'application/json',
-          },
-        },
-      );
-      return res.json(response.data);
-    } catch (err: any) {
-      return res.status(err.response?.status || 500).json({
-        valid: false,
-        error: err.response?.data?.error || 'Verification service error',
-      });
-    }
+  verifyKeyV1(@Req() req: Request, @Res() res: Response) {
+    return proxyTo(this.tenantServiceUrl, req, res, () => '/api/tenant/keys/verify');
   }
 
   @All('v1/keys*')
@@ -308,19 +258,6 @@ export class AppController {
     );
   }
 
-  @All('v1/connectors*')
-  proxyConnectorsV1(@Req() req: Request, @Res() res: Response) {
-    return proxyTo(this.connectorHubUrl, req, res, (url) => {
-      // /v1/connectors → /api/connector-hub/integrations
-      // /v1/connectors/:id/upload → /api/connector-hub/integrations/:id/upload
-      const cleaned = url.replace(/^\/v1\/connectors/, '');
-      if (cleaned === '' || cleaned.startsWith('?')) {
-        return `/api/connector-hub/integrations${cleaned}`;
-      }
-      return `/api/connector-hub/integrations${cleaned}`;
-    });
-  }
-
   @All('v1/onboarding*')
   proxyOnboardingV1(@Req() req: Request, @Res() res: Response) {
     return proxyTo(this.tenantServiceUrl, req, res, (url) =>
@@ -333,21 +270,6 @@ export class AppController {
     return proxyTo(this.tenantServiceUrl, req, res, (url) =>
       url.replace(/^\/v1\/workflow-settings/, '/api/tenant/workflow-settings'),
     );
-  }
-
-  @All('v1/capabilities*')
-  proxyCapabilitiesV1(@Req() req: Request, @Res() res: Response) {
-    return proxyTo(this.capabilityRegistryUrl, req, res);
-  }
-
-  @All('v1/plan*')
-  proxyPlannerV1(@Req() req: Request, @Res() res: Response) {
-    return proxyTo(this.plannerServiceUrl, req, res);
-  }
-
-  @All('v1/plans*')
-  proxyPlansV1(@Req() req: Request, @Res() res: Response) {
-    return proxyTo(this.plannerServiceUrl, req, res);
   }
 
   @All('v1/stats*')
@@ -369,6 +291,11 @@ export class AppController {
     return proxyTo(this.tenantServiceUrl, req, res, (url) =>
       url.replace(/^\/v1\/governance/, '/api/tenant/governance'),
     );
+  }
+
+  @All(['v1/privacy/delete', 'api/privacy/delete'])
+  proxyPrivacyDelete(@Req() req: Request, @Res() res: Response) {
+    return proxyTo(this.tenantServiceUrl, req, res, () => '/api/tenant/privacy/delete');
   }
 
   // ── Telephony webhooks (public) ────────────────────────────────────────────

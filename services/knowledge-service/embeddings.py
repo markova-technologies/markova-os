@@ -1,43 +1,50 @@
 """
-Embedding backends for the Markova Knowledge Service.
-
-Priority order (first key found wins):
-  1. JINA_API_KEY   → jina-embeddings-v3 (free 10M tokens/month, multilingual, 1024-d)
-  2. OPENAI_API_KEY → text-embedding-3-small (paid, 1536-d)
-  3. fallback       → local_embed hash-based (free, offline, 1536-d)
-
-The pgvector column is 1536-d. Jina returns 1024-d vectors, which we zero-pad
-to 1536-d so the schema stays consistent. Cosine similarity is unaffected by
-zero-padding because L2 normalisation happens before comparison.
+Markova OS — Async 1536-d Embedding Backends (P0-RAG-017 / F-17 / F-24 / ADR-08)
+────────────────────────────────────────────────────────────────────────────────
+- Standardizes Cloud SaaS exclusively on OpenAI `text-embedding-3-small` (native 1536-d, zero padding).
+- Removes legacy zero-padded 1024-d Jina fallback (which caused cross-model cosine distortion).
+- Uses non-blocking `httpx.AsyncClient(timeout=10.0)` with batching (never blocks FastAPI event loop).
+- Retains deterministic offline `local_embed` fallback for isolated/air-gapped test profiles.
 """
+
 from __future__ import annotations
 
 import hashlib
 import math
 import os
 import re
-from typing import List
+from typing import List, Optional
 
-DIM = 1536           # pgvector column dimension (do NOT change without a migration)
-JINA_DIM = 1024      # jina-embeddings-v3 native output size
+import httpx
 
+DIM = 1536
+DEFAULT_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
+OPENAI_EMBEDDINGS_URL = os.getenv("OPENAI_EMBEDDINGS_URL", "https://api.openai.com/v1/embeddings")
 _TOKEN_RE = re.compile(r"[a-z0-9\u1200-\u137F]+", re.I)
 
+_shared_client: Optional[httpx.AsyncClient] = None
 
-# ─────────────────────────────────────────────────────────────────────────────
-# LOCAL FALLBACK (hash-based, zero dependencies, works offline)
-# ─────────────────────────────────────────────────────────────────────────────
+
+def _get_client() -> httpx.AsyncClient:
+    global _shared_client
+    if _shared_client is None or _shared_client.is_closed:
+        _shared_client = httpx.AsyncClient(timeout=10.0)
+    return _shared_client
+
+
+async def close_embedding_client() -> None:
+    global _shared_client
+    if _shared_client is not None and not _shared_client.is_closed:
+        await _shared_client.aclose()
+        _shared_client = None
+
 
 def _tokenize(text: str) -> List[str]:
     return _TOKEN_RE.findall((text or "").lower())
 
 
 def local_embed(text: str, dim: int = DIM) -> List[float]:
-    """
-    Hashing bag-of-words embedding — not a neural model, but produces real
-    vectors with cosine similarity (overlapping tokens → higher score).
-    Stable across restarts. 100% free, runs locally.
-    """
+    """Deterministic Amharic + English token-hash embedding for offline/mock CI environments."""
     vec = [0.0] * dim
     tokens = _tokenize(text)
     if not tokens:
@@ -53,107 +60,53 @@ def local_embed(text: str, dim: int = DIM) -> List[float]:
     return [v / norm for v in vec]
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# JINA AI (free, 10M tokens/month, no credit card required)
-# https://jina.ai/embeddings  — get your key at jina.ai
-# ─────────────────────────────────────────────────────────────────────────────
-
-def jina_embed(text: str, api_key: str) -> List[float]:
-    """
-    Call Jina AI's embedding API with jina-embeddings-v3.
-    Returns a 1536-d vector (1024-d output zero-padded to match pgvector schema).
-    
-    Free tier: 10,000,000 tokens/month — no credit card required.
-    Sign up at: https://jina.ai
-    """
-    import urllib.request
-    import json
-
-    payload = json.dumps({
-        "model": "jina-embeddings-v3",
-        "task": "retrieval.passage",       # optimised for RAG/search
-        "late_chunking": False,
-        "dimensions": JINA_DIM,
-        "embedding_type": "float",
-        "input": [text[:8000]],            # Jina accepts a list; we embed one at a time
-    }).encode("utf-8")
-
-    req = urllib.request.Request(
-        "https://api.jina.ai/v1/embeddings",
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-
-    emb: List[float] = data["data"][0]["embedding"]
-
-    # Zero-pad from 1024-d to 1536-d so it fits the pgvector schema
-    if len(emb) < DIM:
-        emb = emb + [0.0] * (DIM - len(emb))
-    else:
-        emb = emb[:DIM]
-
-    return emb
+def _resolve_openai_key() -> Optional[str]:
+    key = (os.getenv("EMBEDDING_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
+    # Guard against accidental Groq key leak to OpenAI (F-19)
+    if not key or key.startswith("gsk_"):
+        return None
+    return key
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# OPENAI (paid, kept as secondary option)
-# ─────────────────────────────────────────────────────────────────────────────
+async def embed_texts_async(texts: List[str], model: str = DEFAULT_MODEL) -> List[List[float]]:
+    """Batch-embed up to 64 passages asynchronously without blocking the FastAPI event loop."""
+    if not texts:
+        return []
 
-def openai_embed(text: str, api_key: str, model: str = "text-embedding-3-small") -> List[float]:
-    import urllib.request
-    import json
+    api_key = _resolve_openai_key()
+    if not api_key:
+        return [local_embed(t) for t in texts]
 
-    payload = json.dumps({"input": text[:8000], "model": model}).encode("utf-8")
-    req = urllib.request.Request(
-        "https://api.openai.com/v1/embeddings",
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    results: List[List[float]] = []
+    client = _get_client()
+    batch_size = 64
 
-    emb = data["data"][0]["embedding"]
-    if len(emb) < DIM:
-        emb = emb + [0.0] * (DIM - len(emb))
-    else:
-        emb = emb[:DIM]
-    return emb
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# PUBLIC API — called by main.py
-# ─────────────────────────────────────────────────────────────────────────────
-
-def embed_text(text: str) -> List[float]:
-    """
-    Priority: JINA_API_KEY → OPENAI_API_KEY → local hash fallback.
-    Never raises — always returns a valid vector.
-    """
-    jina_key = os.getenv("JINA_API_KEY")
-    if jina_key:
+    for i in range(0, len(texts), batch_size):
+        batch = [(t or "")[:8000] for t in texts[i : i + batch_size]]
         try:
-            return jina_embed(text, jina_key)
-        except Exception as e:
-            print(f"⚠️ Jina embedding failed, trying next backend: {e}")
+            resp = await client.post(
+                OPENAI_EMBEDDINGS_URL,
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={"input": batch, "model": model},
+            )
+            resp.raise_for_status()
+            data = resp.json()["data"]
+            data.sort(key=lambda item: item["index"])
+            for item in data:
+                vec = item["embedding"]
+                if len(vec) != DIM:
+                    raise ValueError(f"Expected {DIM}-d embedding, received {len(vec)}-d")
+                results.append(vec)
+        except Exception as exc:
+            print(f"⚠️ Async OpenAI embedding batch failed, falling back to local_embed: {exc}")
+            results.extend(local_embed(t) for t in batch)
 
-    openai_key = os.getenv("EMBEDDING_API_KEY") or os.getenv("OPENAI_API_KEY")
-    if openai_key:
-        try:
-            return openai_embed(text, openai_key)
-        except Exception as e:
-            print(f"⚠️ OpenAI embedding failed, falling back to local: {e}")
+    return results
 
-    return local_embed(text)
+
+async def embed_text_async(text: str, model: str = DEFAULT_MODEL) -> List[float]:
+    vecs = await embed_texts_async([text], model=model)
+    return vecs[0] if vecs else local_embed(text)
 
 
 def vector_literal(vec: List[float]) -> str:
@@ -161,8 +114,4 @@ def vector_literal(vec: List[float]) -> str:
 
 
 def embedding_backend() -> str:
-    if os.getenv("JINA_API_KEY"):
-        return "jina_v3"
-    if os.getenv("EMBEDDING_API_KEY") or os.getenv("OPENAI_API_KEY"):
-        return "openai"
-    return "local_hash"
+    return f"openai:{DEFAULT_MODEL}" if _resolve_openai_key() else "local_hash_1536"

@@ -1,0 +1,82 @@
+{
+  "mappings": [
+    {
+      "name": "mock-openai-embeddings",
+      "request": {
+        "method": "POST",
+        "urlPath": "/v1/embeddings"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "object": "list",
+          "model": "text-embedding-3-small",
+          "data": [
+            {
+              "object": "embedding",
+              "index": 0,
+              "embedding": [0.001, 0.002, 0.003, 0.004]
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 8,
+            "total_tokens": 8
+          }
+        }
+      }
+    },
+    {
+      "name": "mock-llm-chat-completions",
+      "request": {
+        "method": "POST",
+        "urlPath": "/v1/chat/completions"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "id": "chatcmpl-test-mock",
+          "object": "chat.completion",
+          "model": "mock-v1",
+          "choices": [
+            {
+              "index": 0,
+              "message": {
+                "role": "assistant",
+                "content": "ሰላም! ትዕዛዝዎ በተሳካ ሁኔታ ተረጋግጧል።"
+              },
+              "finish_reason": "stop"
+            }
+          ],
+          "usage": {
+            "prompt_tokens": 42,
+            "completion_tokens": 18,
+            "total_tokens": 60
+          }
+        }
+      }
+    },
+    {
+      "name": "mock-cf-access-jwks",
+      "request": {
+        "method": "GET",
+        "urlPath": "/cdn-cgi/access/certs"
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "jsonBody": {
+          "keys": [],
+          "public_certs": []
+        }
+      }
+    }
+  ]
+}

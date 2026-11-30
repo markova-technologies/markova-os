@@ -1,56 +1,51 @@
-version: '3.8'
+# Markova OS — V1 7-Service Hexagonal Architecture (Local Development Compose)
+# Unified root build context (context: .) protected by root .dockerignore (P0-SEC-005 / P0-INF-008)
+# For hardened production overrides (zero internal host ports, internal mesh), apply:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 
 services:
   # ─────────────────────────────────────────────────────────────────────────────
-  # Infrastructure
+  # Backing Infrastructure (PostgreSQL 15 + pgvector & Valkey 8)
   # ─────────────────────────────────────────────────────────────────────────────
   postgres:
     image: pgvector/pgvector:pg15
     container_name: markova-postgres
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-markova_db}
       POSTGRES_USER: ${POSTGRES_USER:-markova}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      - ./infrastructure/postgres/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql
-      - ./infrastructure/postgres/init-roles.sql:/docker-entrypoint-initdb.d/02_init_roles.sql
-    restart: always
+    networks:
+      - mesh_internal
+    restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U markova -d markova_db"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-markova} -d ${POSTGRES_DB:-markova_db}"]
       interval: 10s
       timeout: 5s
       retries: 5
 
   redis:
-    image: redis:7-alpine
+    image: valkey/valkey:8-alpine
     container_name: markova-redis
+    command: ["valkey-server", "--requirepass", "${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}", "--maxmemory-policy", "volatile-lru"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
-    restart: always
+    networks:
+      - mesh_internal
+    restart: unless-stopped
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "valkey-cli -a \"$REDIS_PASSWORD\" ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
 
-  qdrant:
-    image: qdrant/qdrant:v1.9.0
-    container_name: markova-qdrant
-    environment:
-      - QDRANT__SERVICE__API_KEY=${QDRANT_API_KEY:-dev-api-key}
-    ports:
-      - "6333:6333"
-    volumes:
-      - qdrant_data:/qdrant/storage
-    restart: always
-
   # ─────────────────────────────────────────────────────────────────────────────
-  # Core Services (Phase 0 kept set)
+  # V1 7-Service Hexagonal Backing-Service Mesh
   # ─────────────────────────────────────────────────────────────────────────────
   auth-service:
     build:
@@ -58,16 +53,29 @@ services:
       dockerfile: services/auth-service/Dockerfile
     container_name: markova-auth-service
     ports:
-      - "5001:5001"
+      - "127.0.0.1:5001:5001"
     environment:
+      - NODE_ENV=${NODE_ENV:-development}
       - PORT=5001
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-markova}:${POSTGRES_PASSWORD:?err}@postgres:5432/${POSTGRES_DB:-markova_db}
-      - REDIS_URL=redis://redis:6379
+      - AUTH_MODE=${AUTH_MODE:-hybrid}
+      - DATABASE_URL=${APP_DATABASE_URL:-postgresql://${POSTGRES_APP_USER:-markova_app}:${POSTGRES_APP_PASSWORD:-${POSTGRES_PASSWORD}}@postgres:5432/${POSTGRES_DB:-markova_db}}
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?err}@redis:6379
       - SERVICE_AUTH_SECRET=${SERVICE_AUTH_SECRET:?SERVICE_AUTH_SECRET must be set in .env}
+      - VAULT_MASTER_KEY=${VAULT_MASTER_KEY:?VAULT_MASTER_KEY must be set in .env}
+      - JWT_PRIVATE_KEY_B64=${JWT_PRIVATE_KEY_B64:-}
+      - JWT_PUBLIC_KEY_B64=${JWT_PUBLIC_KEY_B64:-}
+      - JWT_KEY_ID=${JWT_KEY_ID:-mk-key-2026-11}
+      - SUPABASE_URL=${SUPABASE_URL:-}
+      - SUPABASE_JWT_SECRET=${SUPABASE_JWT_SECRET:-}
+      - DB_POOL_MAX=6
+    networks:
+      - mesh_internal
     depends_on:
       postgres:
         condition: service_healthy
-    restart: always
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
 
   tenant-service:
     build:
@@ -75,19 +83,24 @@ services:
       dockerfile: services/tenant-service/Dockerfile
     container_name: markova-tenant-service
     ports:
-      - "5002:5002"
+      - "127.0.0.1:5002:5002"
     environment:
+      - NODE_ENV=${NODE_ENV:-development}
       - PORT=5002
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-markova}:${POSTGRES_PASSWORD:?err}@postgres:5432/${POSTGRES_DB:-markova_db}
-      - REDIS_URL=redis://redis:6379
+      - DATABASE_URL=${APP_DATABASE_URL:-postgresql://${POSTGRES_APP_USER:-markova_app}:${POSTGRES_APP_PASSWORD:-${POSTGRES_PASSWORD}}@postgres:5432/${POSTGRES_DB:-markova_db}}
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?err}@redis:6379
       - SERVICE_AUTH_SECRET=${SERVICE_AUTH_SECRET:?SERVICE_AUTH_SECRET must be set in .env}
-      - BILLING_WEBHOOK_SECRET=${BILLING_WEBHOOK_SECRET:?BILLING_WEBHOOK_SECRET must be set in .env}
+      - VAULT_MASTER_KEY=${VAULT_MASTER_KEY:?VAULT_MASTER_KEY must be set in .env}
+      - BILLING_WEBHOOK_SECRET=${BILLING_WEBHOOK_SECRET:-}
+      - DB_POOL_MAX=4
+    networks:
+      - mesh_internal
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    restart: always
+    restart: unless-stopped
 
   agent-builder:
     build:
@@ -95,15 +108,20 @@ services:
       dockerfile: services/agent-builder/Dockerfile
     container_name: markova-agent-builder
     ports:
-      - "5003:5003"
+      - "127.0.0.1:5003:5003"
     environment:
+      - NODE_ENV=${NODE_ENV:-development}
       - PORT=5003
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-markova}:${POSTGRES_PASSWORD:?err}@postgres:5432/${POSTGRES_DB:-markova_db}
+      - DATABASE_URL=${APP_DATABASE_URL:-postgresql://${POSTGRES_APP_USER:-markova_app}:${POSTGRES_APP_PASSWORD:-${POSTGRES_PASSWORD}}@postgres:5432/${POSTGRES_DB:-markova_db}}
+      - SERVICE_AUTH_SECRET=${SERVICE_AUTH_SECRET:?SERVICE_AUTH_SECRET must be set in .env}
       - ORCHESTRATOR_URL=http://orchestrator:6000
+      - DB_POOL_MAX=4
+    networks:
+      - mesh_internal
     depends_on:
       postgres:
         condition: service_healthy
-    restart: always
+    restart: unless-stopped
 
   tool-engine:
     build:
@@ -111,80 +129,85 @@ services:
       dockerfile: services/tool-engine/Dockerfile
     container_name: markova-tool-engine
     ports:
-      - "5004:5004"
+      - "127.0.0.1:5004:5004"
     environment:
+      - NODE_ENV=${NODE_ENV:-development}
       - PORT=5004
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-markova}:${POSTGRES_PASSWORD:?err}@postgres:5432/${POSTGRES_DB:-markova_db}
-      - REDIS_URL=redis://redis:6379
+      - DATABASE_URL=${APP_DATABASE_URL:-postgresql://${POSTGRES_APP_USER:-markova_app}:${POSTGRES_APP_PASSWORD:-${POSTGRES_PASSWORD}}@postgres:5432/${POSTGRES_DB:-markova_db}}
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?err}@redis:6379
+      - SERVICE_AUTH_SECRET=${SERVICE_AUTH_SECRET:?SERVICE_AUTH_SECRET must be set in .env}
+      - VAULT_MASTER_KEY=${VAULT_MASTER_KEY:?VAULT_MASTER_KEY must be set in .env}
+      - DB_POOL_MAX=4
+    networks:
+      - mesh_internal
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    restart: always
+    restart: unless-stopped
 
   knowledge-service:
     build:
-      context: ./services/knowledge-service
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: services/knowledge-service/Dockerfile
     container_name: markova-knowledge-service
     ports:
-      - "5006:5006"
+      - "127.0.0.1:5006:5006"
     environment:
+      - ENVIRONMENT=${NODE_ENV:-development}
       - PORT=5006
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-markova}:${POSTGRES_PASSWORD:?err}@postgres:5432/${POSTGRES_DB:-markova_db}
-      - ALLOWED_ORIGINS=https://dashboard.markova.ai,https://admin.markova.ai,http://localhost:5173,http://localhost:3000
-      - QDRANT_URL=http://qdrant:6333
-      - QDRANT_API_KEY=${QDRANT_API_KEY:-dev-api-key}
+      - DATABASE_URL=${APP_DATABASE_URL:-postgresql://${POSTGRES_APP_USER:-markova_app}:${POSTGRES_APP_PASSWORD:-${POSTGRES_PASSWORD}}@postgres:5432/${POSTGRES_DB:-markova_db}}
+      - SERVICE_AUTH_SECRET=${SERVICE_AUTH_SECRET:?SERVICE_AUTH_SECRET must be set in .env}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-https://app.markova.tech,https://admin.markova.tech,http://localhost:5173,http://localhost:3000}
+      - DB_POOL_MAX_SIZE=6
+    networks:
+      - mesh_internal
     depends_on:
       postgres:
         condition: service_healthy
-    restart: always
-
-  connector-hub:
-    build:
-      context: .
-      dockerfile: services/connector-hub/Dockerfile
-    container_name: markova-connector-hub
-    ports:
-      - "5005:5005"
-    environment:
-      - PORT=5005
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-markova}:${POSTGRES_PASSWORD:?err}@postgres:5432/${POSTGRES_DB:-markova_db}
-      - UPLOAD_DIR=/tmp/connector-uploads
-    volumes:
-      - connector_uploads:/tmp/connector-uploads
-    depends_on:
-      postgres:
-        condition: service_healthy
-    restart: always
+    restart: unless-stopped
 
   orchestrator:
     build:
-      context: ./services/orchestrator
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: services/orchestrator/Dockerfile
     container_name: markova-orchestrator
     ports:
-      - "6000:6000"
+      - "127.0.0.1:6000:6000"
     environment:
+      - ENVIRONMENT=${NODE_ENV:-development}
       - PORT=6000
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-markova}:${POSTGRES_PASSWORD:?err}@postgres:5432/${POSTGRES_DB:-markova_db}
-      - REDIS_URL=redis://redis:6379
+      - RUN_MIGRATIONS_ON_BOOT=false
+      - DATABASE_URL=${APP_DATABASE_URL:-postgresql://${POSTGRES_APP_USER:-markova_app}:${POSTGRES_APP_PASSWORD:-${POSTGRES_PASSWORD}}@postgres:5432/${POSTGRES_DB:-markova_db}}
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?err}@redis:6379
       - TOOL_ENGINE_URL=http://tool-engine:5004
-      - CONNECTOR_HUB_URL=http://connector-hub:5005
+      - KNOWLEDGE_SERVICE_URL=http://knowledge-service:5006
       - TENANT_SERVICE_URL=http://tenant-service:5002
       - SERVICE_AUTH_SECRET=${SERVICE_AUTH_SECRET:?SERVICE_AUTH_SECRET must be set in .env}
-      - TWILIO_AUTH_TOKEN=${TWILIO_AUTH_TOKEN:?TWILIO_AUTH_TOKEN must be set in .env}
-      - TWILIO_ACCOUNT_SID=${TWILIO_ACCOUNT_SID:?err}
-      - SUPABASE_JWT_SECRET=${SUPABASE_JWT_SECRET:?err}
+      - TELEPHONY_WEBHOOK_SECRET=${TELEPHONY_WEBHOOK_SECRET:?TELEPHONY_WEBHOOK_SECRET must be set in .env}
+      - VAULT_MASTER_KEY=${VAULT_MASTER_KEY:?VAULT_MASTER_KEY must be set in .env}
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - TWILIO_AUTH_TOKEN=${TWILIO_AUTH_TOKEN:-}
+      - TWILIO_ACCOUNT_SID=${TWILIO_ACCOUNT_SID:-}
+      - DB_POOL_MIN_SIZE=2
+      - DB_POOL_MAX_SIZE=12
+    networks:
+      - mesh_internal
+      - edge_net
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
       tenant-service:
-        condition: service_started
-    restart: always
+        condition: service_healthy
+      knowledge-service:
+        condition: service_healthy
+    restart: unless-stopped
 
   api-gateway:
     build:
@@ -192,205 +215,43 @@ services:
       dockerfile: services/api-gateway/Dockerfile
     container_name: markova-api-gateway
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
+      - NODE_ENV=${NODE_ENV:-development}
       - PORT=8000
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
+      - AUTH_MODE=${AUTH_MODE:-hybrid}
+      - ENABLE_DEMO_AUTH=${ENABLE_DEMO_AUTH:-false}
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?err}@redis:6379
+      - DATABASE_URL=${APP_DATABASE_URL:-postgresql://${POSTGRES_APP_USER:-markova_app}:${POSTGRES_APP_PASSWORD:-${POSTGRES_PASSWORD}}@postgres:5432/${POSTGRES_DB:-markova_db}}
       - AUTH_SERVICE_URL=http://auth-service:5001
       - TENANT_SERVICE_URL=http://tenant-service:5002
       - AGENT_BUILDER_URL=http://agent-builder:5003
       - TOOL_ENGINE_URL=http://tool-engine:5004
-      - CONNECTOR_HUB_URL=http://connector-hub:5005
       - KNOWLEDGE_SERVICE_URL=http://knowledge-service:5006
       - ORCHESTRATOR_URL=http://orchestrator:6000
-      - CAPABILITY_REGISTRY_URL=http://capability-registry:5009
-      - PLANNER_SERVICE_URL=http://planner-service:5011
       - SERVICE_AUTH_SECRET=${SERVICE_AUTH_SECRET:?SERVICE_AUTH_SECRET must be set in .env}
+      - CLOUDFLARE_TEAM_DOMAIN=${CLOUDFLARE_TEAM_DOMAIN:-}
+      - CLOUDFLARE_ACCESS_AUD=${CLOUDFLARE_ACCESS_AUD:-}
     volumes:
       - ./openapi.yaml:/openapi.yaml:ro
+    networks:
+      - edge_net
+      - mesh_internal
     depends_on:
-      - auth-service
-      - tenant-service
-      - redis
-    restart: always
-
-  # ─────────────────────────────────────────────────────────────────────────────
-  # Workers (kept: real connector sync only)
-  # ─────────────────────────────────────────────────────────────────────────────
-  connector-worker:
-    build:
-      context: ./workers/connector-worker
-      dockerfile: Dockerfile
-    container_name: markova-connector-worker
-    environment:
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-markova}:${POSTGRES_PASSWORD:?err}@postgres:5432/${POSTGRES_DB:-markova_db}
-      - REDIS_URL=redis://redis:6379
-    depends_on:
-      postgres:
+      auth-service:
+        condition: service_healthy
+      tenant-service:
         condition: service_healthy
       redis:
         condition: service_healthy
-    restart: always
+    restart: unless-stopped
 
-  embedding-worker:
-    build:
-      context: ./workers/embedding-worker
-      dockerfile: Dockerfile
-    container_name: markova-embedding-worker
-    environment:
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-markova}:${POSTGRES_PASSWORD:?err}@postgres:5432/${POSTGRES_DB:-markova_db}
-      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-      - EMBEDDING_MODEL=${EMBEDDING_MODEL:-text-embedding-3-small}
-      - POLL_INTERVAL_MS=${EMBEDDING_POLL_MS:-5000}
-      - BATCH_SIZE=${EMBEDDING_BATCH_SIZE:-10}
-    depends_on:
-      postgres:
-        condition: service_healthy
-    restart: always
-
-  event-processor:
-    build:
-      context: ./workers/event-processor
-      dockerfile: Dockerfile
-    container_name: markova-event-processor
-    environment:
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-markova}:${POSTGRES_PASSWORD:?err}@postgres:5432/${POSTGRES_DB:-markova_db}
-      - REDIS_URL=redis://redis:6379
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    restart: always
-
-  voicemail-worker:
-    build:
-      context: ./workers/voicemail-worker
-      dockerfile: Dockerfile
-    container_name: markova-voicemail-worker
-    environment:
-      - REDIS_URL=redis://redis:6379
-      - SENDGRID_API_KEY=${SENDGRID_API_KEY:-}
-      - SMTP_HOST=${SMTP_HOST:-}
-      - SMTP_PORT=${SMTP_PORT:-587}
-      - SMTP_USER=${SMTP_USER:-}
-      - SMTP_PASS=${SMTP_PASS:-}
-      - FROM_EMAIL=${FROM_EMAIL:-voicemail@markova.ai}
-    depends_on:
-      redis:
-        condition: service_healthy
-    restart: always
-
-  # ─────────────────────────────────────────────────────────────────────────────
-  # Phase 1-4 Services (New Microservices — capability-registry, planner, voice, media)
-  # ─────────────────────────────────────────────────────────────────────────────
-  capability-registry:
-    build:
-      context: .
-      dockerfile: services/capability-registry/Dockerfile
-    container_name: markova-capability-registry
-    ports:
-      - "5009:5009"
-    environment:
-      - PORT=5009
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-markova}:${POSTGRES_PASSWORD:?err}@postgres:5432/${POSTGRES_DB:-markova_db}
-      - SERVICE_AUTH_SECRET=${SERVICE_AUTH_SECRET:?SERVICE_AUTH_SECRET must be set in .env}
-    depends_on:
-      postgres:
-        condition: service_healthy
-    restart: always
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:5009/health || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  planner-service:
-    build:
-      context: .
-      dockerfile: services/planner-service/Dockerfile
-    container_name: markova-planner-service
-    ports:
-      - "5011:5011"
-    environment:
-      - PORT=5011
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-markova}:${POSTGRES_PASSWORD:?err}@postgres:5432/${POSTGRES_DB:-markova_db}
-      - CAPABILITY_REGISTRY_URL=http://capability-registry:5009
-    depends_on:
-      postgres:
-        condition: service_healthy
-      capability-registry:
-        condition: service_healthy
-    restart: always
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:5011/health || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  voice-runtime:
-    build:
-      context: .
-      dockerfile: services/voice-runtime/Dockerfile
-    container_name: markova-voice-runtime
-    ports:
-      - "5007:5007"
-    environment:
-      - PORT=5007
-      - REDIS_URL=redis://redis:6379
-      - ORCHESTRATOR_URL=http://orchestrator:6000
-      - DEEPGRAM_API_KEY=${DEEPGRAM_API_KEY:-}
-    depends_on:
-      redis:
-        condition: service_healthy
-    restart: always
-
-  voice-runtime-go:
-    build:
-      context: ./services/voice-runtime-go
-      dockerfile: Dockerfile
-    container_name: markova-voice-runtime-go
-    ports:
-      - "5008:5008"
-    environment:
-      - PORT=5008
-      - ORCHESTRATOR_URL=http://orchestrator:6000
-      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:5173}
-      - SUPABASE_JWT_SECRET=${SUPABASE_JWT_SECRET:?err}
-      - REDIS_URL=redis://redis:6379
-    depends_on:
-      - orchestrator
-      - redis
-    restart: always
-
-  media-server-go:
-    build:
-      context: ./services/media-server-go
-      dockerfile: Dockerfile
-    container_name: markova-media-server-go
-    ports:
-      - "5012:5012"
-      - "10000:10000/udp"
-    environment:
-      - PORT=5012
-      - RTP_PORT=10000
-      - TURN_USERNAME=${TURN_USERNAME:-markova}
-      - TURN_PASSWORD=${TURN_PASSWORD:-markova123}
-      - VOICE_RUNTIME_URL=http://voice-runtime-go:5008
-    restart: always
-
-  coturn:
-    image: coturn/coturn:4.6.2
-    container_name: markova-coturn
-    ports:
-      - "3478:3478"
-      - "3478:3478/udp"
-    command: -n --log-file=stdout --min-port=49152 --max-port=65535 --lt-cred-mech --user=${TURN_USERNAME:-markova}:${TURN_PASSWORD:-markova123} --realm=markova.tech
-    restart: always
+networks:
+  edge_net:
+    driver: bridge
+  mesh_internal:
+    driver: bridge
 
 volumes:
   postgres_data:
   redis_data:
-  qdrant_data:
-  connector_uploads:

@@ -1,3 +1,4 @@
+require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
@@ -8,22 +9,83 @@ const jwt = require('jsonwebtoken');
 const { v4: uuidv4 } = require('uuid');
 const { createClient } = require('redis');
 const requestLogger = require('../../kernel/identity/request-logger');
+const serviceAuth = require('../../kernel/identity/service-auth');
 const { validate, schemas } = require('../../packages/shared-validation');
-require('dotenv').config();
+const totpUtil = require('./totp.util');
+
+// Fail-closed startup validation (P0-SEC-009 / F-09)
+serviceAuth.validateConfig();
 
 const app = express();
 app.use(requestLogger);
 const PORT = process.env.PORT || 5001;
 const jwtKeyManager = require('./jwt-keys');
 
+// Strict tenant role allowlist — platform operators live in `platform_admins` (P0-AUTH-001 / F-01)
+const ALLOWED_TENANT_ROLES = new Set([
+  'owner', 'admin', 'manager', 'supervisor', 'agent', 'analyst', 'developer', 'viewer'
+]);
+const ACCESS_TOKEN_TTL = process.env.ACCESS_TOKEN_TTL || '15m';
+const REFRESH_TOKEN_DAYS = parseInt(process.env.REFRESH_TOKEN_DAYS || '7', 10);
+
+function sha256Hex(val) {
+  return crypto.createHash('sha256').update(String(val)).digest('hex');
+}
+
+function signTenantJwt(payload, expiresIn = ACCESS_TOKEN_TTL) {
+  return jwt.sign(
+    {
+      ...payload,
+      sub: payload.sub || payload.userId,
+      sid: payload.sid || payload.sessionId,
+      aud: 'markova-tenant',
+    },
+    jwtKeyManager.getPrivateKey(),
+    { algorithm: 'RS256', keyid: jwtKeyManager.getKeyId(), expiresIn }
+  );
+}
+
+function signPlatformAdminJwt(admin) {
+  return jwt.sign(
+    {
+      sub: admin.id,
+      userId: admin.id,
+      email: admin.email,
+      name: admin.name,
+      role: String(admin.role || 'PLATFORM_ADMIN').toUpperCase(),
+      aud: 'markova-platform-admin',
+      token_use: 'platform_admin',
+    },
+    jwtKeyManager.getPrivateKey(),
+    { algorithm: 'RS256', keyid: jwtKeyManager.getKeyId(), expiresIn: ACCESS_TOKEN_TTL }
+  );
+}
+
+function verifyMarkovaJwt(token, opts = {}) {
+  let lastErr = null;
+  for (const key of jwtKeyManager.getVerificationKeys()) {
+    try {
+      return jwt.verify(token, key, { algorithms: ['RS256'], ...opts });
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error('Invalid token');
+}
+
 // We use asymmetric RS256 instead of HS256 to allow services to verify
 // tokens without needing the private key that signs them.
 const PRIVATE_KEY = jwtKeyManager.getPrivateKey();
 const PUBLIC_KEY = jwtKeyManager.getPublicKey();
 
-// Export the public key endpoint for other services (Phase 0 API Gateway hardening)
+// Export RFC 7517 JWKS and legacy public-key endpoints (ADR-02 / F-23)
+app.get(['/api/auth/.well-known/jwks.json', '/v1/auth/.well-known/jwks.json', '/.well-known/jwks.json'], (req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  res.json(jwtKeyManager.getJwks());
+});
+
 app.get(['/api/auth/public-key', '/v1/auth/public-key'], (req, res) => {
-  res.json({ publicKey: PUBLIC_KEY });
+  res.json({ publicKey: PUBLIC_KEY, kid: jwtKeyManager.getKeyId() });
 });
 
 // Legacy client-dashboard signup sends `company` instead of `companyName`
@@ -35,8 +97,26 @@ function normalizeClientRegisterBody(req, _res, next) {
 }
 
 
-app.use(cors());
-app.use(express.json());
+const { buildCorsOptions, applyExpressSecurityHeaders } = require('../../kernel/security/cors-options');
+const { LocalVault } = require('../../kernel/identity/secret-vault');
+
+// Banking/INSA Password Complexity Policy (12+ chars, upper, lower, digit, symbol, no common words)
+const STRONG_PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{12,128}$/;
+const BANNED_COMMON_PASSWORDS = new Set([
+  'password123!', 'admin123456!', 'markova1234!', 'qwerty12345!', 'welcome1234!',
+]);
+
+function validateStrongPassword(password) {
+  const pw = String(password || '');
+  if (!STRONG_PASSWORD_REGEX.test(pw) || BANNED_COMMON_PASSWORDS.has(pw.toLowerCase())) {
+    return 'Password must be 12–128 characters and include uppercase, lowercase, a number, and a special character (no common passwords).';
+  }
+  return null;
+}
+
+applyExpressSecurityHeaders(app);
+app.use(cors(buildCorsOptions()));
+app.use(express.json({ limit: '256kb' }));
 
 // Health check endpoints for Render and container monitors
 app.get(['/', '/health', '/api/health', '/v1/health'], (req, res) => {
@@ -62,10 +142,13 @@ app.get(['/api/auth/health/email', '/v1/auth/health/email', '/v1/health/email'],
   });
 });
 
-// Postgres Connection Pool with retries and cloud SSL support (Supabase, Neon, AWS RDS)
+// Postgres Connection Pool tuned for Supavisor :6543 budget (ADR-10)
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes('localhost') || process.env.DATABASE_URL.includes('127.0.0.1'))
+  max: parseInt(process.env.DB_POOL_MAX || '6', 10),
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000,
+  ssl: (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes('localhost') || process.env.DATABASE_URL.includes('127.0.0.1') || process.env.DATABASE_URL.includes('@postgres:') || process.env.DATABASE_URL.includes('@pgbouncer:'))
     ? false
     : { rejectUnauthorized: false }
 });
@@ -365,10 +448,10 @@ app.post(
     return res.status(400).json({ error: 'All fields (name, companyName, email, password) are required' });
   }
 
-  // Strong password policy (Banking-grade compliance: 12+ chars, uppercase, lowercase, number, symbol)
-  const passwordRegex = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{12,}$/;
-  if (!passwordRegex.test(password)) {
-    return res.status(400).json({ error: 'Password must be at least 12 characters long and contain at least one uppercase letter, one lowercase letter, one number, and one special character' });
+  // Strong password policy (INSA/Banking-grade compliance: 12+ chars, uppercase, lowercase, number, symbol)
+  const pwError = validateStrongPassword(password);
+  if (pwError) {
+    return res.status(400).json({ error: pwError });
   }
 
   const client = await pool.connect();
@@ -413,8 +496,8 @@ app.post(
       console.warn('tenant.created event publish skipped:', eventErr.message);
     }
 
-    // 2. Hash Password
-    const passwordHash = await bcrypt.hash(password, 10);
+    // 2. Hash Password (bcrypt cost 12 — INSA/OWASP standard)
+    const passwordHash = await bcrypt.hash(password, 12);
 
     // 3. Create Owner User
     const userRes = await client.query(
@@ -489,20 +572,30 @@ app.post(
     return res.status(400).json({ error: 'Email and password are required' });
   }
 
-  const rateLimitKey = `login_attempts:${email}`;
+  const normalizedEmail = String(email || '').trim().toLowerCase();
+  const clientIp = req.ip || req.headers['x-forwarded-for'] || 'unknown';
+  const rateLimitKey = `login_attempts:${normalizedEmail}:${clientIp}`;
 
   try {
-    const attempts = await redisClient.get(rateLimitKey);
-    if (attempts && parseInt(attempts, 10) >= 5) {
-      return res.status(429).json({ error: 'Too many failed login attempts. Please try again in 15 minutes.' });
+    if (redisClient.isReady) {
+      const attempts = await redisClient.get(rateLimitKey);
+      if (attempts && parseInt(attempts, 10) >= 5) {
+        res.setHeader('Retry-After', '900');
+        return res.status(429).json({ error: 'Too many failed login attempts. Account locked for 15 minutes.' });
+      }
     }
 
     const userRes = await pool.query(
-      'SELECT id, company_id, name, email, password_hash, role, status FROM users WHERE email = $1',
-      [email]
+      'SELECT id, company_id, name, email, password_hash, role, status FROM users WHERE LOWER(email) = $1',
+      [normalizedEmail]
     );
 
     if (userRes.rows.length === 0) {
+      if (redisClient.isReady) {
+        const count = await redisClient.incr(rateLimitKey);
+        await redisClient.expire(rateLimitKey, 15 * 60);
+        if (count >= 5) res.setHeader('Retry-After', '900');
+      }
       return res.status(401).json({ error: 'Invalid email or password' });
     }
 
@@ -514,13 +607,25 @@ app.post(
 
     const isValidPassword = await bcrypt.compare(password, user.password_hash);
     if (!isValidPassword) {
-      await redisClient.incr(rateLimitKey);
-      await redisClient.expire(rateLimitKey, 15 * 60); // 15 minutes lockout
+      let count = 1;
+      if (redisClient.isReady) {
+        count = await redisClient.incr(rateLimitKey);
+        await redisClient.expire(rateLimitKey, 15 * 60); // 15 minutes lockout
+      }
+      if (count >= 5) {
+        await pool.query(
+          `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id, new_value)
+           VALUES ($1, $2, 'AUTH_LOCKOUT', 'user', $2, $3)`,
+          [user.company_id, user.id, JSON.stringify({ email: normalizedEmail, ip: clientIp, failed_attempts: count })]
+        ).catch(() => {});
+        res.setHeader('Retry-After', '900');
+        return res.status(429).json({ error: 'Too many failed login attempts. Account locked for 15 minutes.' });
+      }
       return res.status(401).json({ error: 'Invalid email or password' });
     }
 
     // Successful login - clear failed attempts
-    await redisClient.del(rateLimitKey);
+    if (redisClient.isReady) await redisClient.del(rateLimitKey);
 
     const companyRes = await pool.query('SELECT id, name, slug, logo_url, plan FROM companies WHERE id = $1', [user.company_id]);
     const company = companyRes.rows[0] || {};
@@ -548,44 +653,46 @@ app.post(
       permissions = fallbackPermRes.rows.map(r => r.action);
     }
 
-    // Owner or superadmin always has wildcard access
-    if ((user.role || '').toLowerCase() === 'owner' || (user.role || '').toLowerCase() === 'superadmin') {
+    // Owner always has wildcard access inside their tenant
+    if ((user.role || '').toLowerCase() === 'owner') {
       if (!permissions.includes('*')) permissions.unshift('*');
     }
 
-    // Create Session
+    // Create Session with SHA-256 hashed rotating refresh token (P0-SEC-012 / F-12)
     const sessionId = uuidv4();
+    const familyId = sessionId;
     const deviceInfo = { userAgent: req.headers['user-agent'] };
     const ipAddress = req.ip || req.headers['x-forwarded-for'] || '127.0.0.1';
-    
-    // Refresh token
+
     const refreshToken = crypto.randomBytes(40).toString('hex');
-    const refreshExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
+    const refreshTokenHash = sha256Hex(refreshToken);
+    const refreshExpiresAt = new Date(Date.now() + REFRESH_TOKEN_DAYS * 24 * 60 * 60 * 1000);
 
     await pool.query(
-      `INSERT INTO sessions (id, user_id, company_id, device_info, ip_address, expires_at, refresh_token)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [sessionId, user.id, user.company_id, deviceInfo, ipAddress, refreshExpiresAt.toISOString(), refreshToken]
+      `INSERT INTO sessions (id, user_id, company_id, device_info, ip_address, expires_at, refresh_token_hash, family_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [sessionId, user.id, user.company_id, deviceInfo, ipAddress, refreshExpiresAt.toISOString(), refreshTokenHash, familyId]
     );
 
-    // Sign Token with RS256
-    const token = jwt.sign(
-      {
-        userId: user.id,
-        companyId: user.company_id,
-        name: user.name,
-        role: user.role,
-        sessionId,
-        permissions,
-        subscriptionPlan: plan
-      },
-      PRIVATE_KEY,
-      { algorithm: 'RS256', expiresIn: '1h' } // Short-lived access token
-    );
+    const pverRes = await pool.query('SELECT COALESCE(permissions_version, 1) AS pver FROM users WHERE id = $1', [user.id]).catch(() => ({ rows: [{ pver: 1 }] }));
+    const pver = pverRes.rows[0]?.pver || 1;
+
+    // Sign canonical 15m RS256 Markova Access JWT (ADR-02 / F-14 / F-23)
+    const token = signTenantJwt({
+      userId: user.id,
+      email: user.email,
+      companyId: user.company_id,
+      name: user.name,
+      role: user.role,
+      sessionId,
+      pver,
+      permissions,
+      subscriptionPlan: plan
+    });
 
     // Create Login Audit Log
     await pool.query(
-      `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id) 
+      `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id)
        VALUES ($1, $2, $3, $4, $5)`,
       [user.company_id, user.id, 'USER_LOGIN', 'user', user.id]
     );
@@ -600,8 +707,6 @@ app.post(
       email: user.email,
       role: user.role
     };
-    // Canonical shape uses `user`. Legacy /api/clients/login also includes `client`
-    // so the frozen client-dashboard Login.jsx keeps working without a frontend change.
     const body = {
       success: true,
       token,
@@ -618,157 +723,445 @@ app.post(
   }
 });
 
-// Admin Dedicated Login (Issues JWT with aud: 'admin' and HS256 Supabase compatibility)
-app.post(
-  ['/api/auth/admin/login', '/v1/auth/admin/login'],
-  validate(schemas.login),
-  async (req, res) => {
+// ----------------------------------------------------------------------------
+// Unified Hybrid Auth: Supabase ES256/RS256/HS256 -> Canonical Markova RS256 Exchange (ADR-02 / F-22)
+// ----------------------------------------------------------------------------
+let _supabaseJwksCache = { keys: new Map(), fetchedAt: 0 };
 
-  const { email, password } = req.body;
+async function fetchSupabaseJwks(force = false) {
+  const now = Date.now();
+  if (!force && _supabaseJwksCache.keys.size > 0 && now - _supabaseJwksCache.fetchedAt < 15 * 60 * 1000) {
+    return _supabaseJwksCache.keys;
+  }
+  const jwksUrl =
+    (process.env.SUPABASE_JWKS_URI || '').trim() ||
+    (process.env.SUPABASE_URL ? `${process.env.SUPABASE_URL.replace(/\/+$/, '')}/auth/v1/.well-known/jwks.json` : '');
+  if (!jwksUrl) return new Map();
 
-  if (!email || !password) {
-    return res.status(400).json({ error: 'Email and password are required' });
+  const data = await new Promise((resolve, reject) => {
+    const client = jwksUrl.startsWith('https://') ? https : require('http');
+    const req = client.get(jwksUrl, { timeout: 4000 }, (resp) => {
+      let raw = '';
+      resp.on('data', (chunk) => (raw += chunk));
+      resp.on('end', () => {
+        try { resolve(JSON.parse(raw)); } catch (e) { reject(e); }
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(new Error('Supabase JWKS timeout')); });
+  });
+
+  const keyMap = new Map();
+  for (const jwk of data?.keys || []) {
+    if (jwk.kid) {
+      const keyObj = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+      keyMap.set(jwk.kid, keyObj.export({ type: 'spki', format: 'pem' }).toString());
+    }
+  }
+  _supabaseJwksCache = { keys: keyMap, fetchedAt: now };
+  return keyMap;
+}
+
+async function verifyUpstreamSupabaseToken(token) {
+  const unverified = jwt.decode(token, { complete: true });
+  const alg = unverified?.header?.alg;
+  const kid = unverified?.header?.kid;
+
+  if (alg === 'ES256' || alg === 'RS256') {
+    let keys = await fetchSupabaseJwks(false);
+    let pem = kid ? keys.get(kid) : keys.values().next().value;
+    if (!pem && kid) {
+      keys = await fetchSupabaseJwks(true);
+      pem = keys.get(kid);
+    }
+    if (!pem) throw new Error('Unable to resolve Supabase JWKS verification key');
+    return jwt.verify(token, pem, { algorithms: [alg] });
   }
 
-  const rateLimitKey = `admin_login_attempts:${email}`;
+  if (alg === 'HS256' && process.env.SUPABASE_JWT_SECRET) {
+    return jwt.verify(token, process.env.SUPABASE_JWT_SECRET, { algorithms: ['HS256'] });
+  }
+
+  throw new Error(`Unsupported upstream Supabase JWT algorithm: ${alg}`);
+}
+
+app.post(['/api/auth/exchange-supabase', '/v1/auth/exchange-supabase'], async (req, res) => {
+  if ((process.env.AUTH_MODE || 'hybrid').toLowerCase() === 'local') {
+    return res.status(404).json({ error: 'Supabase token exchange is disabled in local/on-premise auth mode' });
+  }
+
+  const upstreamToken =
+    req.body?.supabaseAccessToken ||
+    (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : null);
+  if (!upstreamToken) {
+    return res.status(400).json({ error: 'supabaseAccessToken is required' });
+  }
 
   try {
-    const attempts = await redisClient.get(rateLimitKey);
-    if (attempts && parseInt(attempts, 10) >= 5) {
-      return res.status(429).json({ error: 'Too many failed login attempts.' });
+    const supaClaims = await verifyUpstreamSupabaseToken(upstreamToken);
+    const email = String(supaClaims.email || '').trim().toLowerCase();
+    const subId = supaClaims.sub;
+    if (!email) {
+      return res.status(401).json({ error: 'Verified email claim missing from Supabase token' });
     }
 
-    const userRes = await pool.query(
-      'SELECT id, company_id, name, email, password_hash, role, status FROM users WHERE email = $1',
+    let userRes = await pool.query(
+      'SELECT id, company_id, name, email, role, status, COALESCE(permissions_version, 1) AS pver FROM users WHERE LOWER(email) = $1 LIMIT 1',
       [email]
     );
+    let user = userRes.rows[0];
 
-    if (userRes.rows.length === 0) {
-      return res.status(401).json({ error: 'Invalid credentials' });
+    // Auto-provision first-time OAuth user cleanly in their own isolated company
+    if (!user) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const displayName = supaClaims.user_metadata?.full_name || supaClaims.user_metadata?.name || email.split('@')[0];
+        const compName = supaClaims.user_metadata?.companyName || `${displayName}'s Workspace`;
+        const slug = `${compName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32)}-${crypto.randomBytes(3).toString('hex')}`;
+        const compIns = await client.query(
+          "INSERT INTO companies (name, slug, plan, status) VALUES ($1, $2, 'starter', 'active') RETURNING id, name, slug, plan",
+          [compName, slug]
+        );
+        const newComp = compIns.rows[0];
+        const randomHash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 12);
+        const uIns = await client.query(
+          `INSERT INTO users (id, company_id, name, email, password_hash, role, status)
+           VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, 'owner', 'active')
+           ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name
+           RETURNING id, company_id, name, email, role, status, COALESCE(permissions_version, 1) AS pver`,
+          [subId || null, newComp.id, displayName, email, randomHash]
+        );
+        user = uIns.rows[0];
+        await client.query(
+          "INSERT INTO user_companies (user_id, company_id, role, status) VALUES ($1, $2, 'owner', 'active') ON CONFLICT DO NOTHING",
+          [user.id, user.company_id]
+        ).catch(() => {});
+        await client.query('COMMIT');
+      } catch (provErr) {
+        await client.query('ROLLBACK');
+        throw provErr;
+      } finally {
+        client.release();
+      }
     }
 
-    const user = userRes.rows[0];
-
-    const allowedAdminRoles = ['superadmin', 'admin', 'platform_admin', 'support_admin', 'billing_admin', 'developer'];
-    if (!allowedAdminRoles.includes((user.role || '').toLowerCase())) {
-      return res.status(403).json({ error: 'Access denied: Admin role required' });
+    if (user.status && user.status !== 'active') {
+      return res.status(403).json({ error: 'Account is suspended or deactivated' });
     }
 
-    if (user.status !== 'active') {
-      return res.status(403).json({ error: 'Account is deactivated' });
+    const compRes = await pool.query('SELECT id, name, slug, logo_url, plan FROM companies WHERE id = $1', [user.company_id]);
+    const company = compRes.rows[0] || { name: 'Markova OS', plan: 'starter' };
+
+    const permRes = await pool.query(
+      `SELECT p.action FROM permissions p
+       JOIN role_permissions rp ON p.id = rp.permission_id
+       JOIN user_roles ur ON rp.role_id = ur.role_id
+       WHERE ur.user_id = $1`,
+      [user.id]
+    ).catch(() => ({ rows: [] }));
+    let permissions = permRes.rows.map((r) => r.action);
+    if ((user.role || '').toLowerCase() === 'owner' && !permissions.includes('*')) {
+      permissions.unshift('*');
     }
 
-    const isValidPassword = await bcrypt.compare(password, user.password_hash);
-    if (!isValidPassword) {
-      await redisClient.incr(rateLimitKey);
-      await redisClient.expire(rateLimitKey, 15 * 60);
-      return res.status(401).json({ error: 'Invalid credentials' });
-    }
+    const sessionId = uuidv4();
+    const refreshToken = crypto.randomBytes(40).toString('hex');
+    const refreshTokenHash = sha256Hex(refreshToken);
+    const refreshExpiresAt = new Date(Date.now() + REFRESH_TOKEN_DAYS * 24 * 60 * 60 * 1000);
 
-    await redisClient.del(rateLimitKey);
+    await pool.query(
+      `INSERT INTO sessions (id, user_id, company_id, device_info, ip_address, expires_at, refresh_token_hash, family_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [sessionId, user.id, user.company_id, { userAgent: req.headers['user-agent'], authSource: 'supabase_exchange' }, req.ip || '127.0.0.1', refreshExpiresAt.toISOString(), refreshTokenHash, sessionId]
+    );
 
-    const secret = process.env.SUPABASE_JWT_SECRET;
-    if (!secret) {
-      return res.status(500).json({ error: 'Server configuration error (missing JWT secret)' });
-    }
+    const token = signTenantJwt({
+      userId: user.id,
+      email: user.email,
+      companyId: user.company_id,
+      name: user.name,
+      role: user.role,
+      sessionId,
+      pver: user.pver || 1,
+      permissions,
+      subscriptionPlan: company.plan || 'starter',
+    });
 
-    // Sign Token with HS256 (Supabase Gateway format) with AUD: admin
-    const token = jwt.sign(
-      {
-        sub: user.id,
+    res.json({
+      success: true,
+      token,
+      refreshToken,
+      user: {
+        id: user.id,
         company_id: user.company_id,
+        company_name: company.name,
+        company_slug: company.slug,
+        company_logo: company.logo_url,
+        name: user.name,
+        email: user.email,
         role: user.role,
-        aud: 'admin'
+        permissions,
       },
-      secret,
-      { algorithm: 'HS256', expiresIn: '24h' }
+    });
+  } catch (err) {
+    console.error('Supabase Token Exchange Error:', err.message);
+    res.status(401).json({ error: 'Invalid or expired Supabase session token' });
+  }
+});
+
+// ----------------------------------------------------------------------------
+// Platform Operator Dedicated Login (P0-AUTH-001 / F-01 / F-30)
+// Queries EXCLUSIVELY `platform_admins` (NEVER tenant `users`), enforces TOTP MFA,
+// and mints a short-lived RS256 `aud: 'markova-platform-admin'` JWT.
+// ----------------------------------------------------------------------------
+app.post(
+  ['/api/auth/admin/login', '/v1/auth/admin/login'],
+  async (req, res) => {
+    const { email, password, totpCode } = req.body || {};
+    const normalizedEmail = String(email || '').trim().toLowerCase();
+
+    if (!normalizedEmail || !password) {
+      return res.status(400).json({ error: 'Email and password are required' });
+    }
+
+    const rateLimitKey = `admin_login_attempts:${normalizedEmail}:${req.ip || 'unknown'}`;
+
+    try {
+      if (redisClient.isReady) {
+        const attempts = await redisClient.get(rateLimitKey);
+        if (attempts && parseInt(attempts, 10) >= 5) {
+          return res.status(429).json({ error: 'Too many failed operator login attempts. Try again in 15 minutes.' });
+        }
+      }
+
+      const adminRes = await pool.query(
+        'SELECT id, email, name, password_hash, role, totp_secret_enc, totp_enabled, is_active FROM platform_admins WHERE LOWER(email) = $1 LIMIT 1',
+        [normalizedEmail]
+      );
+
+      if (adminRes.rows.length === 0) {
+        if (redisClient.isReady) {
+          await redisClient.incr(rateLimitKey);
+          await redisClient.expire(rateLimitKey, 15 * 60);
+        }
+        return res.status(401).json({ error: 'Invalid operator credentials' });
+      }
+
+      const admin = adminRes.rows[0];
+      if (!admin.is_active) {
+        return res.status(403).json({ error: 'Platform operator account is disabled' });
+      }
+
+      const isValidPassword = await bcrypt.compare(password, admin.password_hash);
+      if (!isValidPassword) {
+        if (redisClient.isReady) {
+          await redisClient.incr(rateLimitKey);
+          await redisClient.expire(rateLimitKey, 15 * 60);
+        }
+        return res.status(401).json({ error: 'Invalid operator credentials' });
+      }
+
+      // Mandatory TOTP MFA verification (always required when enabled or in production)
+      const requireTotp = admin.totp_enabled || process.env.NODE_ENV === 'production';
+      if (requireTotp) {
+        if (!admin.totp_secret_enc) {
+          return res.status(403).json({ error: 'TOTP MFA is not enrolled for this platform operator' });
+        }
+        let totpSecretPlain = admin.totp_secret_enc;
+        if (typeof totpSecretPlain === 'string' && totpSecretPlain.startsWith('v1:gcm:')) {
+          const vault = new LocalVault(pool);
+          totpSecretPlain = await vault.decryptEnvelope('platform-admins', totpSecretPlain);
+        }
+        if (!totpUtil.verifyTotp(totpSecretPlain, totpCode)) {
+          if (redisClient.isReady) {
+            const count = await redisClient.incr(rateLimitKey);
+            await redisClient.expire(rateLimitKey, 15 * 60);
+            if (count >= 5) {
+              await pool.query(
+                `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id, new_value)
+                 VALUES (NULL, $1, 'PLATFORM_ADMIN_LOCKOUT', 'platform_admin', $1, $2)`,
+                [admin.id, JSON.stringify({ email: normalizedEmail, ip: req.ip, reason: 'totp_failed' })]
+              ).catch(() => {});
+              res.setHeader('Retry-After', '900');
+            }
+          }
+          return res.status(401).json({ error: 'Valid 6-digit TOTP MFA code is required' });
+        }
+      }
+
+      if (redisClient.isReady) await redisClient.del(rateLimitKey);
+      await pool.query('UPDATE platform_admins SET last_login_at = NOW() WHERE id = $1', [admin.id]);
+
+      const token = signPlatformAdminJwt(admin);
+
+      await pool.query(
+        `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id, new_value)
+         VALUES (NULL, $1, 'PLATFORM_ADMIN_LOGIN', 'platform_admin', $1, $2)`,
+        [admin.id, JSON.stringify({ email: admin.email, role: admin.role, ip: req.ip })]
+      ).catch(() => {});
+
+      res.json({
+        success: true,
+        token,
+        user: {
+          id: admin.id,
+          name: admin.name,
+          email: admin.email,
+          role: admin.role,
+          aud: 'markova-platform-admin',
+        },
+      });
+    } catch (error) {
+      console.error('Platform Admin Login Error:', error);
+      res.status(500).json({ error: 'Internal Server Error during operator login' });
+    }
+  }
+);
+
+// ----------------------------------------------------------------------------
+// Platform Operator Audited Impersonation (P0-AUTH-001 / P0-DEF-022 / F-01 / F-22)
+// Step 1: Issue 60-second single-use opaque code stored in Valkey (never passes JWT in URL/localStorage cross-origin)
+// ----------------------------------------------------------------------------
+app.post(
+  ['/api/auth/admin/impersonate', '/v1/auth/admin/impersonate'],
+  async (req, res) => {
+    const authHeader = req.headers['authorization'];
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ error: 'Missing platform operator token' });
+    }
+    const token = authHeader.slice(7).trim();
+
+    try {
+      const decoded = verifyMarkovaJwt(token, { audience: 'markova-platform-admin' });
+      const adminRole = String(decoded.role || '').toUpperCase();
+      if (!['SUPER_ADMIN', 'PLATFORM_ADMIN', 'SUPPORT_ADMIN', 'BILLING_ADMIN'].includes(adminRole)) {
+        return res.status(403).json({ error: 'Forbidden: Platform operator role required' });
+      }
+
+      const { targetCompanyId, reason } = req.body || {};
+      if (!targetCompanyId) return res.status(400).json({ error: 'targetCompanyId is required' });
+      if (!reason || String(reason).trim().length < 10) {
+        return res.status(400).json({ error: 'Audit reason (>= 10 characters) is required for tenant impersonation' });
+      }
+
+      const targetRes = await pool.query(
+        `SELECT u.id, u.company_id, u.name, u.email, u.role, c.name AS company_name, c.slug AS company_slug, c.plan
+         FROM users u
+         JOIN companies c ON c.id = u.company_id
+         WHERE u.company_id = $1 AND COALESCE(u.status, 'active') = 'active'
+         ORDER BY CASE WHEN LOWER(u.role) = 'owner' THEN 0 ELSE 1 END, u.created_at ASC
+         LIMIT 1`,
+        [targetCompanyId]
+      );
+      if (targetRes.rows.length === 0) {
+        return res.status(404).json({ error: 'Target company not found or has no active users' });
+      }
+
+      const targetUser = targetRes.rows[0];
+      const oneTimeCode = crypto.randomBytes(32).toString('base64url');
+      const codeHash = sha256Hex(oneTimeCode);
+      const record = JSON.stringify({
+        targetUserId: targetUser.id,
+        targetCompanyId: targetUser.company_id,
+        targetEmail: targetUser.email,
+        targetName: targetUser.name,
+        targetRole: targetUser.role,
+        companyName: targetUser.company_name,
+        companySlug: targetUser.company_slug,
+        plan: targetUser.plan || 'starter',
+        adminId: decoded.sub,
+        adminEmail: decoded.email,
+        reason: String(reason).trim(),
+      });
+
+      if (!redisClient.isReady) {
+        return res.status(503).json({ error: 'Session broker (Valkey) unavailable for impersonation code issuance' });
+      }
+      await redisClient.set(`imp_code:${codeHash}`, record, { EX: 60 });
+
+      await pool.query(
+        `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id, new_value)
+         VALUES ($1, $2, 'IMPERSONATE_CODE_ISSUED', 'company', $1, $3)`,
+        [targetUser.company_id, decoded.sub, JSON.stringify({ reason: String(reason).trim(), targetUserId: targetUser.id })]
+      ).catch(() => {});
+
+      res.json({
+        success: true,
+        code: oneTimeCode,
+        expiresInSeconds: 60,
+      });
+    } catch (err) {
+      console.error('Impersonation error:', err.message);
+      res.status(403).json({ error: 'Forbidden: Invalid platform operator token' });
+    }
+  }
+);
+
+// Step 2: Cross-Origin Redemption on client-dashboard origin (Single-Use Atomic GETDEL)
+app.post(['/api/auth/impersonation/redeem', '/v1/auth/impersonation/redeem'], async (req, res) => {
+  const { code } = req.body || {};
+  if (!code || typeof code !== 'string') {
+    return res.status(400).json({ error: 'Impersonation code is required' });
+  }
+
+  try {
+    if (!redisClient.isReady) {
+      return res.status(503).json({ error: 'Session broker unavailable' });
+    }
+    const key = `imp_code:${sha256Hex(code)}`;
+    const raw = typeof redisClient.getDel === 'function'
+      ? await redisClient.getDel(key)
+      : await (async () => { const v = await redisClient.get(key); if (v) await redisClient.del(key); return v; })();
+
+    if (!raw) {
+      return res.status(401).json({ error: 'Impersonation code is invalid, expired, or already used' });
+    }
+
+    const data = JSON.parse(raw);
+    const sessionId = uuidv4();
+    const token = signTenantJwt(
+      {
+        userId: data.targetUserId,
+        email: data.targetEmail,
+        companyId: data.targetCompanyId,
+        name: data.targetName,
+        role: data.targetRole,
+        sessionId,
+        permissions: ['*'],
+        subscriptionPlan: data.plan,
+        act: { sub: data.adminId, email: data.adminEmail, reason: data.reason },
+        impersonator_id: data.adminId,
+      },
+      '15m'
     );
 
     await pool.query(
-      `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id) 
-       VALUES ($1, $2, $3, $4, $5)`,
-      [user.company_id, user.id, 'ADMIN_LOGIN', 'user', user.id]
-    );
+      `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id, new_value)
+       VALUES ($1, $2, 'IMPERSONATE_SESSION_REDEEMED', 'company', $1, $3)`,
+      [data.targetCompanyId, data.adminId, JSON.stringify({ targetUserId: data.targetUserId, reason: data.reason, sessionId })]
+    ).catch(() => {});
 
     res.json({
       success: true,
       token,
       user: {
-        id: user.id,
-        name: user.name,
-        email: user.email,
-        role: user.role
-      }
+        id: data.targetUserId,
+        name: data.targetName,
+        email: data.targetEmail,
+        role: data.targetRole,
+        company_id: data.targetCompanyId,
+        company_name: data.companyName,
+        company_slug: data.companySlug,
+        impersonatorId: data.adminId,
+        impersonationReason: data.reason,
+      },
     });
-  } catch (error) {
-    console.error('Admin Login Error:', error);
-    res.status(500).json({ error: 'Internal Server Error during admin login' });
+  } catch (err) {
+    console.error('Impersonation redeem error:', err.message);
+    res.status(500).json({ error: 'Failed to redeem impersonation code' });
   }
 });
-
-// Admin Impersonation Endpoint
-app.post(
-  ['/api/auth/admin/impersonate', '/v1/auth/admin/impersonate'],
-  async (req, res) => {
-    const authHeader = req.headers['authorization'];
-    if (!authHeader) return res.status(401).json({ error: 'Missing token' });
-    const token = authHeader.split(' ')[1];
-    
-    try {
-      const secret = process.env.SUPABASE_JWT_SECRET;
-      if (!secret) return res.status(500).json({ error: 'Missing secret' });
-      
-      const decoded = jwt.verify(token, secret, { algorithms: ['HS256'] });
-      if (decoded.aud !== 'admin') {
-        return res.status(403).json({ error: 'Admin token required' });
-      }
-
-      const { targetCompanyId } = req.body;
-      if (!targetCompanyId) return res.status(400).json({ error: 'targetCompanyId required' });
-
-      // Find an active user in the target company
-      const targetRes = await pool.query('SELECT id, company_id, name, email, role FROM users WHERE company_id = $1 LIMIT 1', [targetCompanyId]);
-      if (targetRes.rows.length === 0) return res.status(404).json({ error: 'Target company not found or has no users' });
-      
-      const targetUser = targetRes.rows[0];
-
-      // Sign a client token acting as targetUser, with impersonator flag
-      const clientToken = jwt.sign(
-        {
-          sub: targetUser.id,
-          company_id: targetUser.company_id,
-          role: targetUser.role,
-          impersonator_id: decoded.sub
-        },
-        secret,
-        { algorithm: 'HS256', expiresIn: '1h' }
-      );
-      
-      await pool.query(
-        `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id) 
-         VALUES ($1, $2, $3, $4, $5)`,
-        [targetUser.company_id, decoded.sub, 'IMPERSONATE_TENANT', 'company', targetCompanyId]
-      );
-
-      res.json({
-        success: true,
-        token: clientToken,
-        user: {
-          id: targetUser.id,
-          name: targetUser.name,
-          email: targetUser.email,
-          role: targetUser.role,
-          company_id: targetUser.company_id,
-          impersonatorId: decoded.sub
-        }
-      });
-
-    } catch (err) {
-      console.error('Impersonation error:', err);
-      res.status(401).json({ error: 'Invalid admin token' });
-    }
-  }
-);
 
 // Token Verification Endpoint
 app.post(['/api/auth/verify-token', '/v1/auth/verify-token'], async (req, res) => {
@@ -779,103 +1172,205 @@ app.post(['/api/auth/verify-token', '/v1/auth/verify-token'], async (req, res) =
   }
 
   try {
-    const decoded = jwt.verify(token, PUBLIC_KEY, { algorithms: ['RS256'] });
-    
-    // Validate session wasn't revoked
-    if (decoded.sessionId) {
-      const sessionRes = await pool.query(
-        'SELECT revoked_at FROM sessions WHERE id = $1',
-        [decoded.sessionId]
-      );
+    const decoded = verifyMarkovaJwt(token);
+    const sid = decoded.sid || decoded.sessionId;
+    if (sid) {
+      const sessionRes = await pool.query('SELECT revoked_at FROM sessions WHERE id = $1', [sid]);
       if (sessionRes.rows.length === 0 || sessionRes.rows[0].revoked_at) {
         return res.json({ valid: false, error: 'Session has been revoked' });
       }
     }
-
     res.json({ valid: true, decoded });
   } catch (err) {
     res.json({ valid: false, error: 'Token invalid or expired' });
   }
 });
 
-// Refresh Token Endpoint
+// Refresh Token Endpoint — SHA-256 Hashed Single-Use Rotation with Family Theft Detection (P0-SEC-012 / F-12)
 app.post(['/api/auth/refresh-token', '/v1/auth/refresh', '/v1/auth/refresh-token'], async (req, res) => {
-  const { refreshToken } = req.body;
+  const { refreshToken } = req.body || {};
   if (!refreshToken) return res.status(400).json({ error: 'Refresh token is required' });
 
+  const tokenHash = sha256Hex(refreshToken);
+  const client = await pool.connect();
   try {
-    const sessionRes = await pool.query(
-      `SELECT s.id as session_id, s.user_id, s.company_id, s.expires_at, s.revoked_at,
-              u.name, u.role, u.status, c.plan
+    await client.query('BEGIN');
+    const sessionRes = await client.query(
+      `SELECT s.id AS session_id, s.user_id, s.company_id, s.expires_at, s.revoked_at,
+              s.family_id, s.replaced_by,
+              u.name, u.email, u.role, u.status, COALESCE(u.permissions_version, 1) AS pver, c.plan
        FROM sessions s
        JOIN users u ON s.user_id = u.id
        JOIN companies c ON s.company_id = c.id
-       WHERE s.refresh_token = $1`,
-      [refreshToken]
+       WHERE s.refresh_token_hash = $1
+       FOR UPDATE`,
+      [tokenHash]
     );
 
     if (sessionRes.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(401).json({ error: 'Invalid refresh token' });
     }
 
     const session = sessionRes.rows[0];
 
+    // Reuse detection: a previously rotated refresh token was replayed -> revoke ENTIRE session family!
+    if (session.replaced_by) {
+      const famId = session.family_id || session.session_id;
+      const revokedFamily = await client.query(
+        'UPDATE sessions SET revoked_at = NOW() WHERE family_id = $1 OR id = $1 RETURNING id',
+        [famId]
+      );
+      await client.query('COMMIT');
+      if (redisClient.isReady) {
+        for (const r of revokedFamily.rows) {
+          await redisClient.set(`revoked_sid:${r.id}`, '1', { EX: 900 });
+          await redisClient.set(`session_revoked:${r.id}`, 'true', { EX: 900 });
+        }
+      }
+      return res.status(401).json({ error: 'Refresh token reuse detected. Entire session family revoked.', code: 'REFRESH_TOKEN_REUSE_DETECTED' });
+    }
+
     if (session.revoked_at || session.status !== 'active' || new Date(session.expires_at) < new Date()) {
+      await client.query('ROLLBACK');
       return res.status(401).json({ error: 'Session expired or revoked' });
     }
 
-    // Fetch permissions
-    const permRes = await pool.query(`
-      SELECT p.action 
-      FROM permissions p
-      JOIN role_permissions rp ON p.id = rp.permission_id
-      JOIN user_roles ur ON rp.role_id = ur.role_id
-      WHERE ur.user_id = $1
-    `, [session.user_id]);
-    const permissions = permRes.rows.map(r => r.action);
+    // Rotate refresh token atomically
+    const newSessionId = uuidv4();
+    const newRefreshToken = crypto.randomBytes(40).toString('hex');
+    const newRefreshHash = sha256Hex(newRefreshToken);
+    const newExpiresAt = new Date(Date.now() + REFRESH_TOKEN_DAYS * 24 * 60 * 60 * 1000);
+    const familyId = session.family_id || session.session_id;
 
-    // Issue new access token
-    const token = jwt.sign(
-      {
-        userId: session.user_id,
-        companyId: session.company_id,
-        name: session.name,
-        role: session.role,
-        sessionId: session.session_id,
-        permissions,
-        subscriptionPlan: session.plan
-      },
-      PRIVATE_KEY,
-      { algorithm: 'RS256', expiresIn: '1h' }
+    await client.query(
+      `INSERT INTO sessions (id, user_id, company_id, device_info, ip_address, expires_at, refresh_token_hash, family_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [newSessionId, session.user_id, session.company_id, { userAgent: req.headers['user-agent'] }, req.ip || '127.0.0.1', newExpiresAt.toISOString(), newRefreshHash, familyId]
+    );
+    await client.query(
+      'UPDATE sessions SET replaced_by = $1, revoked_at = NOW() WHERE id = $2',
+      [newSessionId, session.session_id]
     );
 
-    res.json({ success: true, token });
+    const permRes = await client.query(
+      `SELECT p.action FROM permissions p
+       JOIN role_permissions rp ON p.id = rp.permission_id
+       JOIN user_roles ur ON rp.role_id = ur.role_id
+       WHERE ur.user_id = $1`,
+      [session.user_id]
+    );
+    const permissions = permRes.rows.map((r) => r.action);
+    if ((session.role || '').toLowerCase() === 'owner' && !permissions.includes('*')) {
+      permissions.unshift('*');
+    }
+
+    await client.query('COMMIT');
+
+    const token = signTenantJwt({
+      userId: session.user_id,
+      email: session.email,
+      companyId: session.company_id,
+      name: session.name,
+      role: session.role,
+      sessionId: newSessionId,
+      pver: session.pver || 1,
+      permissions,
+      subscriptionPlan: session.plan,
+    });
+
+    res.json({ success: true, token, refreshToken: newRefreshToken });
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
     console.error('Refresh Token Error:', err);
     res.status(500).json({ error: 'Internal Server Error' });
+  } finally {
+    client.release();
   }
 });
 
-// SSO/SCIM mock routes removed in Phase 0 (quarantined under _quarantine/kernel/identity/).
-
-// Logout User
+// Logout User — Instant <50ms Valkey Revocation (P0-SEC-014 / F-14)
 app.post(['/api/auth/logout', '/v1/auth/logout'], async (req, res) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(400).json({ error: 'Token is required' });
   }
-  
-  const token = authHeader.split(' ')[1];
+
+  const token = authHeader.slice(7).trim();
   try {
-    const decoded = jwt.verify(token, PUBLIC_KEY, { algorithms: ['RS256'] });
-    if (decoded.sessionId) {
-      await pool.query('UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE id = $1', [decoded.sessionId]);
-      // Cache revocation for 24 hours so API Gateway can block it immediately without querying DB
-      await redisClient.set(`session_revoked:${decoded.sessionId}`, 'true', { EX: 24 * 60 * 60 });
+    const decoded = verifyMarkovaJwt(token);
+    const sid = decoded.sid || decoded.sessionId;
+    if (sid) {
+      await pool.query('UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE id = $1', [sid]);
+      if (redisClient.isReady) {
+        await redisClient.set(`revoked_sid:${sid}`, '1', { EX: 900 });
+        await redisClient.set(`session_revoked:${sid}`, 'true', { EX: 900 });
+      }
     }
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: 'Internal server error' });
+    res.status(401).json({ error: 'Invalid or expired token' });
+  }
+});
+
+// Workspace Switcher for Multi-Org Users (`user_companies` — P0-AUTH-002 / F-02)
+app.post(['/api/auth/switch-workspace', '/v1/auth/switch-workspace'], async (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  const { targetCompanyId } = req.body || {};
+  if (!targetCompanyId) return res.status(400).json({ error: 'targetCompanyId is required' });
+
+  try {
+    const decoded = verifyMarkovaJwt(authHeader.slice(7).trim(), { audience: 'markova-tenant' });
+    const userId = decoded.sub || decoded.userId;
+
+    const memRes = await pool.query(
+      `SELECT uc.company_id, uc.role, uc.status, c.name AS company_name, c.slug AS company_slug, c.plan,
+              u.name, u.email, COALESCE(u.permissions_version, 1) AS pver
+       FROM user_companies uc
+       JOIN companies c ON c.id = uc.company_id
+       JOIN users u ON u.id = uc.user_id
+       WHERE uc.user_id = $1 AND uc.company_id = $2 AND uc.status = 'active'`,
+      [userId, targetCompanyId]
+    );
+    if (memRes.rows.length === 0) {
+      return res.status(403).json({ error: 'Forbidden: Not an active member of target workspace' });
+    }
+
+    const m = memRes.rows[0];
+    await pool.query('UPDATE users SET company_id = $1, role = $2 WHERE id = $3', [m.company_id, m.role, userId]);
+
+    const permissions = m.role === 'owner' ? ['*'] : [];
+    const sessionId = decoded.sid || decoded.sessionId || uuidv4();
+    const token = signTenantJwt({
+      userId,
+      email: m.email,
+      companyId: m.company_id,
+      name: m.name,
+      role: m.role,
+      sessionId,
+      pver: m.pver,
+      permissions,
+      subscriptionPlan: m.plan || 'starter',
+    });
+
+    res.json({
+      success: true,
+      token,
+      user: {
+        id: userId,
+        company_id: m.company_id,
+        company_name: m.company_name,
+        company_slug: m.company_slug,
+        name: m.name,
+        email: m.email,
+        role: m.role,
+      },
+    });
+  } catch (err) {
+    res.status(401).json({ error: 'Invalid authentication token' });
   }
 });
 
@@ -1383,21 +1878,6 @@ async function authenticateUser(req, res, next) {
       } catch (hsErr) {}
     }
 
-    // 3. Fallback for sandbox/demo header tokens in non-production development
-    if (process.env.NODE_ENV !== 'production' && (token.startsWith('demo-token') || token.startsWith('test-token'))) {
-      const headerCompanyId = req.headers['x-company-id'] || req.headers['x-tenant-id'];
-      if (headerCompanyId) {
-        req.user = {
-          userId: '00000000-0000-0000-0000-000000000001',
-          companyId: headerCompanyId,
-          name: 'Demo Admin',
-          role: 'owner',
-          permissions: ['*']
-        };
-        return next();
-      }
-    }
-
     return res.status(401).json({ error: 'Invalid or expired authentication token' });
   }
 }
@@ -1410,8 +1890,8 @@ function requirePermission(requiredPermission) {
     }
 
     const role = (req.user.role || '').toLowerCase();
-    // Owner and Superadmin bypass granular permission checks
-    if (role === 'owner' || role === 'superadmin' || req.user.permissions?.includes('*')) {
+    // Only tenant Owner (or explicit wildcard) bypasses granular permission checks (F-01)
+    if (role === 'owner' || req.user.permissions?.includes('*')) {
       return next();
     }
 
@@ -1506,6 +1986,13 @@ app.post(['/api/auth/users/invite', '/v1/users/invite'], authenticateUser, requi
     return res.status(400).json({ error: 'Role is required' });
   }
 
+  const normalizedRole = String(role).trim().toLowerCase();
+  if (!ALLOWED_TENANT_ROLES.has(normalizedRole)) {
+    return res.status(400).json({
+      error: `Invalid tenant role "${role}". Platform-operator roles cannot be assigned via tenant invitations.`,
+    });
+  }
+
   const isLinkInvite = inviteType === 'link' || !email || !email.trim();
   let normalizedEmail = null;
 
@@ -1575,16 +2062,17 @@ app.post(['/api/auth/users/invite', '/v1/users/invite'], authenticateUser, requi
       );
     }
 
-    // Generate token & expiration (7 days)
-    const token = crypto.randomBytes(32).toString('hex');
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    // Generate 256-bit token & store ONLY SHA-256 token_hash (48h TTL — P0-AUTH-002 / F-02)
+    const token = crypto.randomBytes(32).toString('base64url');
+    const tokenHash = sha256Hex(token);
+    const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000);
 
-    // Insert invitation
+    // Insert invitation (masked placeholder in legacy `token` column if NOT NULL)
     const invRes = await pool.query(`
-      INSERT INTO invitations (company_id, email, role_id, role_name, department_id, token, invited_by, expires_at, status)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')
-      RETURNING id, email, role_name, department_id, token, expires_at, created_at, status
-    `, [companyId, normalizedEmail, roleId, role.toLowerCase(), departmentId || null, token, req.user.userId, expiresAt.toISOString()]);
+      INSERT INTO invitations (company_id, email, role_id, role_name, department_id, token, token_hash, invited_by, expires_at, status)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'pending')
+      RETURNING id, email, role_name, department_id, expires_at, created_at, status
+    `, [companyId, normalizedEmail, roleId, normalizedRole, departmentId || null, `sha256:${tokenHash.slice(0, 16)}`, tokenHash, req.user.userId, expiresAt.toISOString()]);
 
     const invitation = invRes.rows[0];
 
@@ -1605,11 +2093,11 @@ app.post(['/api/auth/users/invite', '/v1/users/invite'], authenticateUser, requi
       });
     }
 
-    // Create Audit Log
+    // Create Audit Log (never log raw invite token or inviteUrl containing secret token)
     await pool.query(
       `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id, new_value)
        VALUES ($1, $2, 'USER_INVITED', 'invitation', $3, $4)`,
-      [companyId, req.user.userId, invitation.id, JSON.stringify({ email: normalizedEmail, role, inviteType: isLinkInvite ? 'link' : 'email', inviteUrl })]
+      [companyId, req.user.userId, invitation.id, JSON.stringify({ email: normalizedEmail, role: normalizedRole, inviteType: isLinkInvite ? 'link' : 'email' })]
     );
 
     res.status(201).json({
@@ -1637,8 +2125,9 @@ app.get(['/api/auth/invitations/verify/:token', '/v1/invitations/verify/:token']
   }
 
   try {
+    const tokenHash = sha256Hex(token);
     const invRes = await pool.query(`
-      SELECT 
+      SELECT
         i.id, i.email, i.role_name, i.company_id, i.expires_at, i.status,
         c.name AS company_name,
         c.slug AS company_slug,
@@ -1649,8 +2138,8 @@ app.get(['/api/auth/invitations/verify/:token', '/v1/invitations/verify/:token']
       JOIN companies c ON i.company_id = c.id
       LEFT JOIN departments d ON i.department_id = d.id
       LEFT JOIN roles r ON (LOWER(i.role_name) = LOWER(r.name) AND (r.company_id = i.company_id OR r.company_id IS NULL))
-      WHERE i.token = $1
-    `, [token]);
+      WHERE i.token_hash = $1 OR i.token = $2
+    `, [tokenHash, token]);
 
     if (invRes.rows.length === 0) {
       return res.status(404).json({ error: 'Invitation not found or invalid link' });
@@ -1666,6 +2155,13 @@ app.get(['/api/auth/invitations/verify/:token', '/v1/invitations/verify/:token']
       return res.status(410).json({ error: 'This invitation has expired. Please ask your administrator to send a new invite.' });
     }
 
+    // Tell frontend whether existing-account login is required prior to acceptance (F-02)
+    let requiresExistingLogin = false;
+    if (invitation.email) {
+      const ex = await pool.query('SELECT 1 FROM users WHERE LOWER(email) = $1 LIMIT 1', [invitation.email.toLowerCase()]);
+      requiresExistingLogin = ex.rows.length > 0;
+    }
+
     res.json({
       success: true,
       invitation: {
@@ -1676,7 +2172,8 @@ app.get(['/api/auth/invitations/verify/:token', '/v1/invitations/verify/:token']
         role: invitation.role_name,
         roleDisplayName: invitation.role_display_name || invitation.role_name,
         departmentName: invitation.department_name,
-        expiresAt: invitation.expires_at
+        expiresAt: invitation.expires_at,
+        requiresExistingLogin,
       }
     });
   } catch (err) {
@@ -1686,26 +2183,33 @@ app.get(['/api/auth/invitations/verify/:token', '/v1/invitations/verify/:token']
 });
 
 // ----------------------------------------------------------------------------
-// 4. Accept Invitation (PUBLIC: Supports Email+Password AND SSO/OAuth - Option C)
+// 4. Accept Invitation — Hardened Against Cross-Tenant Account Takeover (P0-AUTH-002 / F-02)
+// SECURITY:
+//   - Existing accounts MUST present a valid RS256 Bearer JWT whose verified email matches invitation.email.
+//   - NEVER overwrites existing users.password_hash or primary users.company_id!
+//   - Attaches multi-org membership via `user_companies`.
+//   - `ssoProvider` passwordless bypass is PERMANENTLY REMOVED.
 // ----------------------------------------------------------------------------
 app.post(['/api/auth/users/accept-invite', '/v1/users/accept-invite'], async (req, res) => {
-  const { token, name, password, email: providedEmail, ssoProvider, ssoUserId } = req.body;
+  const { token, name, password, email: providedEmail } = req.body || {};
 
   if (!token) {
     return res.status(400).json({ error: 'Invitation token is required' });
   }
 
-  // Option C: If not SSO, password is required
-  if (!ssoProvider && !password) {
-    return res.status(400).json({ error: 'Password is required to set up your account' });
-  }
-
-  if (password) {
-    const passwordRegex = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{12,}$/;
-    if (!passwordRegex.test(password)) {
-      return res.status(400).json({
-        error: 'Password must be at least 12 characters long and contain at least one uppercase letter, one lowercase letter, one number, and one special character'
-      });
+  // Optional verified authenticated caller (REQUIRED if invited email already belongs to an existing account)
+  let callerUser = null;
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    try {
+      const dec = verifyMarkovaJwt(authHeader.slice(7).trim(), { audience: 'markova-tenant' });
+      const callerRes = await pool.query(
+        'SELECT id, email, name, company_id, role, status, COALESCE(permissions_version, 1) AS pver FROM users WHERE id = $1 LIMIT 1',
+        [dec.sub || dec.userId]
+      );
+      callerUser = callerRes.rows[0] || null;
+    } catch {
+      return res.status(401).json({ error: 'Invalid authentication token supplied for invitation acceptance' });
     }
   }
 
@@ -1713,13 +2217,14 @@ app.post(['/api/auth/users/accept-invite', '/v1/users/accept-invite'], async (re
   try {
     await client.query('BEGIN');
 
-    // 1. Find and lock the invitation
+    const tokenHash = sha256Hex(token);
     const invRes = await client.query(`
-      SELECT i.*, c.plan, c.name as company_name, c.slug as company_slug, c.logo_url as company_logo
+      SELECT i.*, c.plan, c.name AS company_name, c.slug AS company_slug, c.logo_url AS company_logo
       FROM invitations i
       JOIN companies c ON i.company_id = c.id
-      WHERE i.token = $1 FOR UPDATE
-    `, [token]);
+      WHERE i.token_hash = $1 OR i.token = $2
+      FOR UPDATE
+    `, [tokenHash, token]);
 
     if (invRes.rows.length === 0) {
       await client.query('ROLLBACK');
@@ -1727,6 +2232,11 @@ app.post(['/api/auth/users/accept-invite', '/v1/users/accept-invite'], async (re
     }
 
     const invitation = invRes.rows[0];
+    const inviteRole = String(invitation.role_name || 'viewer').toLowerCase();
+    if (!ALLOWED_TENANT_ROLES.has(inviteRole)) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Invitation references a disallowed role' });
+    }
 
     if (invitation.status !== 'pending') {
       await client.query('ROLLBACK');
@@ -1744,38 +2254,56 @@ app.post(['/api/auth/users/accept-invite', '/v1/users/accept-invite'], async (re
       return res.status(400).json({ error: 'Email address is required to activate account' });
     }
 
-    // 2. Hash password if provided
-    let passwordHash = null;
-    if (password) {
-      passwordHash = await bcrypt.hash(password, 10);
-    }
-
-    // 3. Create or Update user record
-    const existingUser = await client.query('SELECT id, role, company_id FROM users WHERE email = $1', [userEmail]);
+    const existingUserRes = await client.query(
+      'SELECT id, company_id, name, email, role, status, COALESCE(permissions_version, 1) AS pver FROM users WHERE LOWER(email) = $1 LIMIT 1',
+      [userEmail]
+    );
     let user;
 
-    if (existingUser.rows.length > 0) {
-      // User exists (e.g. from OAuth or previous registration), update their tenant link
-      const userUpdateRes = await client.query(`
-        UPDATE users 
-        SET company_id = $1, role = $2, department_id = $3, status = 'active',
-            name = COALESCE($4, name),
-            password_hash = COALESCE($5, password_hash)
-        WHERE id = $6
-        RETURNING id, company_id, name, email, role, status
-      `, [invitation.company_id, invitation.role_name, invitation.department_id, name || null, passwordHash, existingUser.rows[0].id]);
-      user = userUpdateRes.rows[0];
+    if (existingUserRes.rows.length > 0) {
+      // CRITICAL SECURITY GATE (F-02): Existing account MUST be authenticated as the exact invited email!
+      const existing = existingUserRes.rows[0];
+      if (!callerUser || callerUser.email.toLowerCase() !== userEmail) {
+        await client.query('ROLLBACK');
+        return res.status(401).json({
+          error: 'An account with this email already exists. Sign in as that account first to join this workspace.',
+          code: 'AUTHENTICATED_ACCEPT_REQUIRED',
+        });
+      }
+
+      // Attach membership strictly via user_companies — NEVER overwrite existing users.password_hash or primary company_id!
+      await client.query(
+        `INSERT INTO user_companies (user_id, company_id, role, department_id, status)
+         VALUES ($1, $2, $3, $4, 'active')
+         ON CONFLICT (user_id, company_id) DO UPDATE SET role = EXCLUDED.role, status = 'active'`,
+        [existing.id, invitation.company_id, inviteRole, invitation.department_id || null]
+      );
+      user = { ...existing, company_id: invitation.company_id, role: inviteRole };
     } else {
-      // New user creation
+      // Brand-new account: password MUST satisfy complexity policy (ssoProvider bypass removed!)
+      const passwordRegex = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{12,}$/;
+      if (!password || !passwordRegex.test(password)) {
+        await client.query('ROLLBACK');
+        return res.status(400).json({
+          error: 'Password must be at least 12 characters with uppercase, lowercase, number, and special character'
+        });
+      }
+      const passwordHash = await bcrypt.hash(password, 12);
       const userCreateRes = await client.query(`
         INSERT INTO users (company_id, name, email, password_hash, role, department_id, status)
         VALUES ($1, $2, $3, $4, $5, $6, 'active')
-        RETURNING id, company_id, name, email, role, status
-      `, [invitation.company_id, name || userEmail.split('@')[0], userEmail, passwordHash, invitation.role_name, invitation.department_id]);
+        RETURNING id, company_id, name, email, role, status, COALESCE(permissions_version, 1) AS pver
+      `, [invitation.company_id, name || userEmail.split('@')[0], userEmail, passwordHash, inviteRole, invitation.department_id || null]);
       user = userCreateRes.rows[0];
+
+      await client.query(
+        `INSERT INTO user_companies (user_id, company_id, role, department_id, status)
+         VALUES ($1, $2, $3, $4, 'active')
+         ON CONFLICT DO NOTHING`,
+        [user.id, invitation.company_id, inviteRole, invitation.department_id || null]
+      );
     }
 
-    // Update invitation email if link invite
     if (!invitation.email) {
       await client.query('UPDATE invitations SET email = $1 WHERE id = $2', [userEmail, invitation.id]);
     }
@@ -1822,30 +2350,31 @@ app.post(['/api/auth/users/accept-invite', '/v1/users/accept-invite'], async (re
       permissions = fallbackPerms.rows.map(r => r.action);
     }
 
-    // 7. Create Session
+    // 7. Create Session with hashed rotating refresh token
     const sessionId = uuidv4();
     const deviceInfo = { userAgent: req.headers['user-agent'] };
     const ipAddress = req.ip || req.headers['x-forwarded-for'] || '127.0.0.1';
     const refreshToken = crypto.randomBytes(40).toString('hex');
-    const refreshExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    const refreshTokenHash = sha256Hex(refreshToken);
+    const refreshExpiresAt = new Date(Date.now() + REFRESH_TOKEN_DAYS * 24 * 60 * 60 * 1000);
 
     await client.query(`
-      INSERT INTO sessions (id, user_id, company_id, device_info, ip_address, expires_at, refresh_token)
-      VALUES ($1, $2, $3, $4, $5, $6, $7)
-    `, [sessionId, user.id, user.company_id, deviceInfo, ipAddress, refreshExpiresAt.toISOString(), refreshToken]);
+      INSERT INTO sessions (id, user_id, company_id, device_info, ip_address, expires_at, refresh_token_hash, family_id)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    `, [sessionId, user.id, user.company_id, deviceInfo, ipAddress, refreshExpiresAt.toISOString(), refreshTokenHash, sessionId]);
 
-    // 8. Sign RS256 JWT
-    const tokenPayload = {
+    // 8. Sign canonical 15m RS256 JWT
+    const accessToken = signTenantJwt({
       userId: user.id,
+      email: user.email,
       companyId: user.company_id,
       name: user.name,
       role: user.role,
       sessionId,
+      pver: user.pver || 1,
       permissions,
       subscriptionPlan: invitation.plan || 'starter'
-    };
-
-    const accessToken = jwt.sign(tokenPayload, PRIVATE_KEY, { algorithm: 'RS256', expiresIn: '1h' });
+    });
 
     // 9. Audit Log
     await client.query(`
@@ -1892,6 +2421,11 @@ app.patch(['/api/auth/users/:id/role', '/v1/users/:id/role'], authenticateUser, 
     return res.status(400).json({ error: 'Target role is required' });
   }
 
+  const normalizedRole = String(role).trim().toLowerCase();
+  if (!ALLOWED_TENANT_ROLES.has(normalizedRole)) {
+    return res.status(400).json({ error: `Disallowed role "${role}". Platform roles cannot be assigned to tenant members.` });
+  }
+
   try {
     // Lookup target user
     const targetUserRes = await pool.query('SELECT id, role, email FROM users WHERE id = $1 AND company_id = $2', [targetUserId, companyId]);
@@ -1907,19 +2441,19 @@ app.patch(['/api/auth/users/:id/role', '/v1/users/:id/role'], authenticateUser, 
       return res.status(403).json({ error: 'Only the Organization Owner can modify the Owner role' });
     }
 
-    if (role.toLowerCase() === 'owner' && userRole !== 'owner') {
+    if (normalizedRole === 'owner' && userRole !== 'owner') {
       return res.status(403).json({ error: 'Only the Owner can transfer or assign the Owner role' });
     }
 
     // Role Hierarchy check for Admin (Option A)
-    if (userRole !== 'owner' && userRole !== 'superadmin') {
+    if (userRole !== 'owner') {
       const targetRolePerms = await pool.query(`
         SELECT p.action
         FROM permissions p
         JOIN role_permissions rp ON p.id = rp.permission_id
         JOIN roles r ON rp.role_id = r.id
         WHERE LOWER(r.name) = LOWER($1) AND (r.company_id = $2 OR r.company_id IS NULL)
-      `, [role, companyId]);
+      `, [normalizedRole, companyId]);
 
       const targetActions = targetRolePerms.rows.map(r => r.action);
       const inviterPerms = req.user.permissions || [];
@@ -1932,8 +2466,21 @@ app.patch(['/api/auth/users/:id/role', '/v1/users/:id/role'], authenticateUser, 
       }
     }
 
-    // Update user role
-    await pool.query('UPDATE users SET role = $1 WHERE id = $2 AND company_id = $3', [role.toLowerCase(), targetUserId, companyId]);
+    // Update user role & bump permissions_version for instant <50ms invalidation (P0-SEC-014 / F-14)
+    const pverRes = await pool.query(
+      'UPDATE users SET role = $1, permissions_version = COALESCE(permissions_version, 1) + 1 WHERE id = $2 AND company_id = $3 RETURNING permissions_version',
+      [normalizedRole, targetUserId, companyId]
+    );
+    await pool.query(
+      'UPDATE user_companies SET role = $1 WHERE user_id = $2 AND company_id = $3',
+      [normalizedRole, targetUserId, companyId]
+    ).catch(() => {});
+
+    if (redisClient.isReady) {
+      const newPver = pverRes.rows[0]?.permissions_version || 2;
+      await redisClient.set(`user_pver:${targetUserId}`, String(newPver), { EX: 86400 });
+      await redisClient.del(`user_cache:${targetUserId}`);
+    }
 
     // Update user_roles join table
     const roleLookup = await pool.query(
@@ -2011,13 +2558,19 @@ app.delete(['/api/auth/users/:id', '/v1/users/:id'], authenticateUser, requirePe
     // Set status to deactivated
     await pool.query("UPDATE users SET status = 'deactivated' WHERE id = $1 AND company_id = $2", [targetUserId, companyId]);
 
-    // Force revoke all active sessions for this user
+    // Force revoke all active sessions & mark user suspended in Valkey immediately (<50ms — F-14)
     const sessionsRes = await pool.query(
       'UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = $1 RETURNING id',
       [targetUserId]
     );
-    for (const row of sessionsRes.rows) {
-      await redisClient.set(`session_revoked:${row.id}`, 'true', { EX: 24 * 60 * 60 });
+    await pool.query("UPDATE user_companies SET status = 'suspended' WHERE user_id = $1 AND company_id = $2", [targetUserId, companyId]).catch(() => {});
+    if (redisClient.isReady) {
+      await redisClient.set(`user_suspended:${targetUserId}`, '1', { EX: 86400 });
+      await redisClient.del(`user_cache:${targetUserId}`);
+      for (const row of sessionsRes.rows) {
+        await redisClient.set(`revoked_sid:${row.id}`, '1', { EX: 900 });
+        await redisClient.set(`session_revoked:${row.id}`, 'true', { EX: 900 });
+      }
     }
 
     // Audit Log

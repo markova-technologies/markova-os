@@ -1974,3 +1974,54 @@ ame, prompt, and 	eam_id, completely omitting the  oice_provider,  oice_id, mode
 - **Lessons Learned**:
   1. Multi-line edits must use distinct, uniquely anchored target blocks to avoid duplicate replacements.
   2. In Python route handlers, framework injection objects like `Request` must be explicitly declared in endpoint signatures to be populated by the dependency injection container.
+
+
+---
+
+### [2026-12-01] MARKOVA OS V1 Master Hardening (`feat/markova-os-v1-hardening`) — Hidden Bugs & Verification Learnings
+- **Problems Discovered & Resolved During Implementation + Verification:**
+  1. **Silent Total Amharic Transcription Drop (`services/orchestrator/core/domain/amharic_engine.py:70` & `services/orchestrator/main.py:1631`):** Both files contained `if '' in text or '\ufffd' in text: return True` (mojibake stripped `\ufffd` out of the first string literal, leaving empty string `''`, which evaluates to `True` for **every** Python string!). Every valid Amharic utterance passed through `is_garbage_transcription()` would have been falsely rejected as garbage. Fixed both to `if '\ufffd' in text:` and locked down with `SEC-TC-31` regression tests in `scripts/security/run_p0_security_tests.py`.
+  2. **Unassigned Module-Level `knowledge_adapter` (`services/orchestrator/main.py` `lifespan()`):** `lifespan()` initialized `knowledge_adapter` without listing it in the `global` statement, silently leaving module-level `knowledge_adapter = None` at runtime. Fixed by declaring `global db_pool, redis_client, ..., knowledge_adapter, tool_adapter`.
+  3. **Duplicate Hardcoded Demo API Key Bypass (`services/api-gateway/src/app.controller.ts`):** In addition to `auth.middleware.ts`, `POST /v1/keys/verify` contained a second hardcoded `mk_live_c3d4` / `mk_test_demo` acceptance path and lacked raw JSON proxy forwarding. Removed completely and added explicit `401` rejection in `auth.middleware.ts`.
+  4. **Hardcoded Fallback Secret & Dev Bypass in Shared Kernel (`kernel/identity/tenant-guard.js`):** Shared Express guard fell back to `'markova-service-auth-secret-change-in-prod'` and accepted unsigned dev headers & `demo-token`, affecting `tenant-service`, `agent-builder`, and `tool-engine`. Replaced with fail-closed `SERVICE_AUTH_SECRET` HMAC + `RS256` JWKS auto-refresh.
+  5. **Docker Compose v5 `!reset` vs `!override` Semantics (`docker-compose.prod.yml`):** Using `ports: !reset` with a child port list in Compose v5 clears the entire list (exposing 0 ports on `api-gateway`). Fixed to `ports: !override` (`127.0.0.1:8000:8000`) on `api-gateway` while retaining `ports: !reset []` on all backing and internal services; verified via `docker compose -f docker-compose.yml -f docker-compose.prod.yml config`.
+  6. **Cloudflare Access Team Domain Alias (`services/api-gateway/src/cloudflare-access.util.ts`):** Harmonized `CLOUDFLARE_TEAM_DOMAIN` / `CF_TEAM_DOMAIN` and wired `CLOUDFLARE_ACCESS_JWKS_URI` in `docker-compose.security-test.yml`.
+  7. **Windows Docker Desktop 4.100 Storage Relocation to `D:\DockerWSL`:** Editing `"DataFolder"` in `%APPDATA%\Docker\settings-store.json` alone was insufficient because Docker Desktop still opened `%LOCALAPPDATA%\Docker\wsl\disk\docker_data.vhdx`. Moving `docker_data.vhdx` to `D:\DockerWSL\disk\`, creating an NTFS Directory Junction (`mklink /J`), and configuring `%USERPROFILE%\.wslconfig` (`memory=5GB`, `swapFile=D:\\DockerWSL\\wsl-swap.vhdx`) cleanly relocated 100% of Docker storage off `C:` (`C:` recovered to `4.10 GB` free; `0` bytes written to `C:` during BuildKit verification).
+  8. **`.dockerignore` `.env.example` Exception:** `!**/.env.example` caused `SEC-TC-08` BuildKit canary verification to report `.env.example` inside build context. Removed the negation so zero `.env*` files ever enter production container images.
+- **Verification Results:**
+  - `services/api-gateway`: `npm run build` (`nest build`) -> **EXIT 0**.
+  - `apps/client-dashboard`: `npm run build` (`vite build`, 2,607 modules) -> **EXIT 0**.
+  - `apps/admin-dashboard`: `npm run build` (`vite build`, 2,775 modules) -> **EXIT 0**.
+  - 13 Node JS services/kernel files (`node --check`) -> **100% OK**.
+  - 18 Python modules/scripts (`python -m py_compile`) -> **100% OK**.
+  - `node scripts/security/run_node_security_tests.js` (`SEC-TC-02`, `SEC-TC-12`, `SEC-TC-13`, `SEC-TC-15`) -> **ALL PASSED**.
+  - `python scripts/security/run_p0_security_tests.py` (`SEC-TC-09`, `SEC-TC-12`, `SEC-TC-14`, `SEC-TC-15` cross-language Node<->Python HKDF-GCM, `SEC-TC-20`, `SEC-TC-21` cross-language HMAC, `SEC-TC-26`, `SEC-TC-28`, `SEC-TC-29`, `SEC-TC-30`, `SEC-TC-31`, Strix SARIF dual-gate) -> **ALL PASSED**.
+  - BuildKit `.dockerignore` canary test (`SEC-TC-08`) on `D:\DockerWSL` -> **PASS** (`0` leaks; `C:` free stayed `4.10 GB`).
+  - `docker compose` prod & security-test (`minimal`/`full`) config validation (`SEC-TC-11`) -> **PASS** (only `127.0.0.1:8000` in prod and `127.0.0.1:18000` in security-test).
+- **Lessons Learned:**
+  1. Always run active linguistic tests (`SEC-TC-31`) on UTF-8 Amharic string guards—silent mojibake turning `'\ufffd'` into `''` breaks 100% of transcriptions without any syntax or compile error.
+  2. Always inspect the rendered output of `docker compose config` after using Compose override tags (`!reset` vs `!override`).
+  3. Cross-language cryptographic tests (encrypt in Node -> decrypt in Python and vice-versa) catch parameter-order or encoding drift immediately.
+
+### [2026-12-01] Antigravity Global `mcp_config.json` Location & Offline Marketplace Error
+- **Error/Problem:** User's Antigravity Customizations UI did not show the newly added `supabase` MCP server, and attempting to install `Supabase` from Marketplace failed with `dial tcp: lookup www.gstatic.com: no such host`.
+- **How it Happened:**
+  1. Antigravity had already migrated global customization configs to `C:\Users\zelal\.gemini\config\mcp_config.json` (marked by `.migrated`), whereas the initial Supabase snippet was written only to the legacy `C:\Users\zelal\.gemini\antigravity\mcp_config.json`.
+  2. Host DNS (`192.168.0.1`) and virtual adapter (`26.221.162.13`, gateway `26.0.0.1` with no DNS) had no external DNS resolution (`lookup www.gstatic.com` and `mcp.supabase.com` failed, matching Docker's offline registry error).
+- **Resolution:** Added `"supabase"` into `C:\Users\zelal\.gemini\config\mcp_config.json` (verified JSON valid with `clerk`, `Neon`, `rea`, `stitch`, `supabase`, `upstash`) and documented the offline DNS/VPN check before authenticating Supabase OAuth.
+
+### [2026-12-01] Phase 0 Live Supabase MCP Audit & Step 1 INSA VAPT Hardening (`feat/markova-os-v1-hardening`)
+- **Live Supabase Audit Findings (`xrawhqzcptvzyobgoxqw`, Postgres 17.6.1.155, `us-east-2`):**
+  1. **30 `rls_disabled_in_public` ERRORs:** All 67 `public.*` tables had `anon` & `authenticated` PostgREST grants, while 30 tables (`sessions`, `invitations`, `secret_vault`, `developer_webhooks`, `knowledge_documents`, `transcripts`, `conversation_messages`, `semantic_response_cache`, `agent_tools`, etc.) had `rls_enabled = false`. Zero tables had `FORCE RLS`, and `markova_app` (`NOBYPASSRLS`) did not yet exist.
+  2. **6 `function_search_path_mutable` + 2 `handle_new_user()` RPC Exposure WARNs:** `public.handle_new_user()` was `SECURITY DEFINER` with `proconfig = null` and directly executable by `anon`/`authenticated` via `/rest/v1/rpc/handle_new_user`.
+  3. **1 `auth_leaked_password_protection` WARN:** HaveIBeenPwned check disabled in Supabase Auth settings.
+- **Additional Code Bugs Caught & Fixed:**
+  1. **PostgreSQL `RESTRICTIVE`-only RLS Policy Trap (`infrastructure/migrations/025_activate_force_rls.sql`):** Creating only a `RESTRICTIVE` policy on a table with `ENABLE ROW LEVEL SECURITY` grants zero rows even when `app.current_tenant` matches (PostgreSQL requires at least one `PERMISSIVE` policy). Fixed by dropping all legacy policies on every tenant table and creating explicit fail-closed `AS PERMISSIVE` policies for `markova_app`, enabling RLS on all remaining non-`company_id` tables, pinning `SET search_path = public, pg_temp` on all 6 existing public functions, and revoking `EXECUTE` on `handle_new_user()` from `PUBLIC`/`anon`/`authenticated`.
+  2. **Encrypted TOTP Seed Verification (`services/auth-service/server.js` & `scripts/bootstrap-platform-admin.js`):** `/v1/auth/admin/login` passed `admin.totp_secret_enc` directly into `totpUtil.verifyTotp` without decrypting `v1:gcm:` envelopes. Added `LocalVault.decryptEnvelope('platform-admins', ...)` support and encrypted storage in `bootstrap-platform-admin.js`.
+  3. **Login Lockout Case-Sensitivity & User Enumeration (`services/auth-service/server.js`):** Lockout key was case-sensitive (`login_attempts:${email}`), skipped incrementing on unknown emails, and used `bcrypt` cost 10. Normalized email lowercase + `(email, ip)` keying, incremented uniformly on failures, logged `AUTH_LOCKOUT` + `Retry-After: 900`, upgraded to `bcrypt` cost 12, and enforced 12-char complexity helper.
+  4. **Permissive `cors()` & Missing Headers (`api-gateway`, `auth-service`, `tenant-service`, `agent-builder`, `tool-engine`):** Replaced wide-open `cors()` with shared `kernel/security/cors-options.js` + `x-powered-by` removal and full INSA Helmet config (`HSTS`, `CSP`, `Frameguard`, `Referrer-Policy`, `Permissions-Policy`).
+  5. **INSA Docs Factual Parity & Right to Erasure:** Implemented RLS-scoped `POST /v1/privacy/delete` (`tenant-service` + `api-gateway`) and rewrote all 6 `docs/insa/` documents to 100% factual alignment (fixing `ISO-8606` -> `ISO-8601` and removing unprovisioned SIEM/cron claims).
+  6. **Seeder Schema Alignment (`scripts/security/seed-test-tenants.py`):** Aligned column names (`name`/`status` on `users`, `name`/`totp_secret_enc` on `platform_admins`, `status` on `user_companies`) with migration `024`.
+- **Lesson Learned:**
+  1. Never create a `RESTRICTIVE`-only PostgreSQL RLS policy without dropping legacy policies and supplying a strict `PERMISSIVE` policy for the runtime role.
+  2. Running `supabase_mcp` `get_advisors` catches live PostgREST `anon`/`authenticated` exposure and `SECURITY DEFINER` RPC leaks that local code inspection alone cannot see.

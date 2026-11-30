@@ -33,5 +33,25 @@ audio/
 audit_findings_clean.json
 audit_findings_raw.json
 
+# Cryptographic keys, local databases, and security test artifacts (P0-SEC-005 / F-30)
+*.pem
+**/*.pem
+*.key
+**/*.key
+*.p12
+**/*.p12
+*.db
+**/*.db
+*.db-journal
+**/*.db-journal
+*.sqlite
+**/*.sqlite
+*.sqlite3
+**/*.sqlite3
+strix_runs/
+.strix/
+artifacts/
+brag-output/
+.env.test.ephemeral
 
 .agents/skills/brag/assets/

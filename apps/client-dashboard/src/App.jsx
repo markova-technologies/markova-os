@@ -33,8 +33,9 @@ const Profile = lazy(() => import('./pages/Profile'))
 const AcceptInvite = lazy(() => import('./pages/AcceptInvite'))
 const WorkspaceLogin = lazy(() => import('./pages/WorkspaceLogin'))
 const WorkspaceAcceptInvite = lazy(() => import('./pages/WorkspaceAcceptInvite'))
+const ImpersonateRedeem = lazy(() => import('./pages/ImpersonateRedeem'))
 
-import { getMe, login as loginRequest, logout as logoutRequest, tokenStore, isDemoMode } from './api/client'
+import api, { getMe, login as loginRequest, logout as logoutRequest, tokenStore, isDemoMode } from './api/client'
 import { supabase } from './config/supabase'
 import { ROUTES } from './config/site'
 
@@ -82,22 +83,42 @@ function App() {
   useEffect(() => {
     let mounted = true
 
+    // Helper: Exchange Supabase ES256/HS256 OAuth token once for canonical Markova RS256 JWT (ADR-02 / F-22)
+    const exchangeSupabaseSession = async (session) => {
+      try {
+        const { data } = await api.post('/auth/exchange-supabase', {
+          supabaseAccessToken: session.access_token,
+        })
+        if (data?.token && mounted) {
+          tokenStore.set(data.token, data.refreshToken || null)
+          localStorage.setItem('user', JSON.stringify(data.user))
+          setIsAuthenticated(true)
+          setUser(data.user)
+          return true
+        }
+      } catch (exErr) {
+        console.warn('Supabase-to-Markova RS256 token exchange failed:', exErr?.response?.data?.error || exErr.message)
+      }
+      return false
+    }
+
     // 1. Subscribe to Supabase auth events (OAuth redirect, sign-in, token refresh)
     const { data: authListener } = supabase.auth.onAuthStateChange(async (event, session) => {
       if (!mounted) return
       if (session?.access_token) {
-        tokenStore.set(session.access_token, session.refresh_token)
-        const userData = {
-          id: session.user.id,
-          email: session.user.email,
-          name: session.user.user_metadata?.full_name || session.user.user_metadata?.name || session.user.email?.split('@')[0],
-          companyName: session.user.user_metadata?.companyName || 'Markova Enterprise',
+        const exchanged = await exchangeSupabaseSession(session)
+        if (!exchanged && mounted) {
+          const userData = {
+            id: session.user.id,
+            email: session.user.email,
+            name: session.user.user_metadata?.full_name || session.user.user_metadata?.name || session.user.email?.split('@')[0],
+            companyName: session.user.user_metadata?.companyName || 'Markova Enterprise',
+          }
+          localStorage.setItem('user', JSON.stringify(userData))
+          setUser(userData)
         }
-        localStorage.setItem('user', JSON.stringify(userData))
-        setIsAuthenticated(true)
-        setUser(userData)
 
-        // Clear ugly OAuth hash fragment from browser URL address bar
+        // Clear OAuth hash fragment from browser URL address bar
         if (window.location.hash.includes('access_token')) {
           window.history.replaceState(null, '', window.location.pathname === '/' ? '/app' : window.location.pathname)
         }
@@ -111,21 +132,14 @@ function App() {
 
     // 2. Initial token & session verification
     const verifyToken = async () => {
-      // Check Supabase session first (handles OAuth callback or existing Supabase session)
       try {
         const { data: { session } } = await supabase.auth.getSession().catch(() => ({ data: {} }))
         if (session?.access_token && mounted) {
-          tokenStore.set(session.access_token, session.refresh_token)
-          const userData = {
-            id: session.user.id,
-            email: session.user.email,
-            name: session.user.user_metadata?.full_name || session.user.user_metadata?.name || session.user.email?.split('@')[0],
-            companyName: session.user.user_metadata?.companyName || 'Markova Enterprise',
+          const existingToken = tokenStore.get()
+          const isAlreadyMarkovaRs256 = existingToken && existingToken !== session.access_token && !existingToken.startsWith('demo-token')
+          if (!isAlreadyMarkovaRs256) {
+            await exchangeSupabaseSession(session)
           }
-          localStorage.setItem('user', JSON.stringify(userData))
-          setIsAuthenticated(true)
-          setUser(userData)
-
           if (window.location.hash.includes('access_token')) {
             window.history.replaceState(null, '', window.location.pathname === '/' ? '/app' : window.location.pathname)
           }
@@ -256,6 +270,10 @@ function App() {
               path={ROUTES.workspaceInvite}
               element={<WorkspaceAcceptInvite onLogin={handleLogin} />}
             />
+            <Route
+              path="/auth/impersonate"
+              element={<ImpersonateRedeem onLogin={handleLogin} />}
+            />
 
             {/* Authenticated product shell — all console UI under /app/* */}
             <Route
@@ -294,8 +312,19 @@ function App() {
                                 <Route path="knowledge" element={<RequirePermission permission="knowledge:read"><KnowledgeCenter /></RequirePermission>} />
                                 <Route path="phone-channels" element={<RequirePermission permission="telephony:read"><PhoneChannels /></RequirePermission>} />
                                 <Route path="keys" element={<RequirePermission permission="keys:read"><Keys /></RequirePermission>} />
-                                <Route path="integrations" element={<RequirePermission permission="integrations:read"><IntegrationHub /></RequirePermission>} />
-                                <Route path="tools" element={<Navigate to="/app/integrations" replace />} />
+                                {import.meta.env.VITE_ENABLE_V2_MODULES === 'true' ? (
+                                  <>
+                                    <Route path="integrations" element={<RequirePermission permission="integrations:read"><IntegrationHub /></RequirePermission>} />
+                                    <Route path="tools" element={<Navigate to="/app/integrations" replace />} />
+                                    <Route path="governance" element={<RequirePermission permission="governance:read"><Governance /></RequirePermission>} />
+                                  </>
+                                ) : (
+                                  <>
+                                    <Route path="integrations" element={<Navigate to="/app/agent-studio" replace />} />
+                                    <Route path="tools" element={<Navigate to="/app/agent-studio" replace />} />
+                                    <Route path="governance" element={<Navigate to={ROUTES.app} replace />} />
+                                  </>
+                                )}
                                 <Route path="call-center" element={<RequirePermission permission="calls:read"><CallCenter /></RequirePermission>} />
                                 <Route path="call-center/:callId" element={<RequirePermission permission="calls:read"><CallCenter /></RequirePermission>} />
                                 <Route path="usage" element={<RequirePermission permission="analytics:read"><UsageCenter /></RequirePermission>} />
@@ -304,7 +333,6 @@ function App() {
                                 <Route path="profile" element={<Profile />} />
                                 <Route path="billing" element={<RequirePermission permission="billing:read"><BillingCenter /></RequirePermission>} />
                                 <Route path="crm" element={<RequirePermission permission="crm:read"><CRM /></RequirePermission>} />
-                                <Route path="governance" element={<RequirePermission permission="governance:read"><Governance /></RequirePermission>} />
                                 <Route path="organization" element={<RequirePermission permission="users:read"><Organization /></RequirePermission>} />
                                 <Route path="notifications" element={<Notifications />} />
                                 <Route path="*" element={<Navigate to={ROUTES.app} replace />} />

@@ -89,7 +89,9 @@ api.interceptors.request.use(async (config) => {
       tokenStore.set(session.access_token, session.refresh_token);
     }
   }
-  if (token) config.headers.Authorization = `Bearer ${token}`;
+  if (token && token !== 'demo-token' && !token.startsWith('demo-token')) {
+    config.headers.Authorization = `Bearer ${token}`;
+  }
   config.headers['x-markova-env'] = currentEnvironment();
 
   try {

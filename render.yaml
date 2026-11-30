@@ -1,52 +1,168 @@
+# Markova OS — Authoritative V1 7-Service Hexagonal Render Blueprint (ADR-01 / ADR-12)
+# - Public Edge Services: markova-api-gateway, markova-orchestrator (locked with Cloudflare Origin mTLS)
+# - Private Mesh Services (type: pserv): auth, tenant, agent-builder, tool-engine, knowledge (zero public URLs)
+# - Shared Env Group: markova-prod-core (DATABASE_URL, REDIS_URL, SERVICE_AUTH_SECRET, VAULT_MASTER_KEY, etc.)
+# - Playground Preserved: markova-ai-backend-us (isolated R&D playground, completely separate from production workflow)
+
 services:
-  # ============================================================================
-  # Production Multi-Tenant AI Orchestrator (Core Voice Runtime)
-  # ============================================================================
+  # ── Public Edge: API Gateway ─────────────────────────────────────────────────
+  - type: web
+    name: markova-api-gateway
+    env: docker
+    plan: starter
+    region: ohio
+    dockerfilePath: services/api-gateway/Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - fromGroup: markova-prod-core
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 8000
+      - key: ENABLE_DEMO_AUTH
+        value: "false"
+      - key: AUTH_SERVICE_URL
+        value: http://markova-auth-service:5001
+      - key: TENANT_SERVICE_URL
+        value: http://markova-tenant-service:5002
+      - key: AGENT_BUILDER_URL
+        value: http://markova-agent-builder:5003
+      - key: TOOL_ENGINE_URL
+        value: http://markova-tool-engine:5004
+      - key: KNOWLEDGE_SERVICE_URL
+        value: http://markova-knowledge-service:5006
+      - key: ORCHESTRATOR_URL
+        value: https://markova-orchestrator.onrender.com
+
+  # ── Public Carrier Edge: Multi-Tenant AI Voice Orchestrator ──────────────────
   - type: web
     name: markova-orchestrator
     env: docker
-    plan: free # Free tier compatible; upgrade to starter/standard anytime without code changes
+    plan: starter
     region: ohio
     dockerfilePath: services/orchestrator/Dockerfile
     dockerContext: .
     healthCheckPath: /health
     envVars:
+      - fromGroup: markova-prod-core
+      - key: ENVIRONMENT
+        value: production
       - key: PORT
         value: 10000
+      - key: RUN_MIGRATIONS_ON_BOOT
+        value: "false"
       - key: WEB_CONCURRENCY
-        value: 1 # Free tier: 1 worker (~180MB RAM). Upgrade plan: increase to 2 or 4 for higher throughput
+        value: 1
       - key: DB_POOL_MIN_SIZE
-        value: 1 # Free tier: conservative pool size
+        value: 2
       - key: DB_POOL_MAX_SIZE
-        value: 5 # Upgrade plan: increase to 15 or 25
-      - key: DATABASE_URL
-        sync: false # Set in Render Dashboard (Supabase pooler port 6543)
-      - key: REDIS_URL
-        sync: false # Set in Render Dashboard (Upstash Redis)
-      - key: SERVICE_AUTH_SECRET
-        sync: false # Set in Render Dashboard
-      - key: GROQ_API_KEY
-        sync: false # Set in Render Dashboard
-      - key: OPENAI_API_KEY
-        sync: false # Set in Render Dashboard
-      - key: ELEVENLABS_API_KEY
-        sync: false # Set in Render Dashboard
-      - key: HASAB_API_KEY
-        sync: false # Optional
-      - key: JWT_SECRET
-        sync: false # Set in Render Dashboard
-      - key: SUPABASE_JWT_SECRET
-        sync: false # Set in Render Dashboard
+        value: 12
+      - key: TOOL_ENGINE_URL
+        value: http://markova-tool-engine:5004
+      - key: KNOWLEDGE_SERVICE_URL
+        value: http://markova-knowledge-service:5006
+      - key: TENANT_SERVICE_URL
+        value: http://markova-tenant-service:5002
       - key: ALLOWED_ORIGINS
-        value: https://markova-os-client-dashboard.vercel.app,https://markova-os-admin.vercel.app,http://localhost:5173
+        value: https://app.markova.tech,https://admin.markova.tech
       - key: ORCHESTRATOR_BASE_URL
         value: https://markova-orchestrator.onrender.com
 
-  # ============================================================================
-  # Experimental Voice Playground (Preserved for R&D & Voice Testing)
-  # ============================================================================
+  # ── Private Mesh: Sovereign Identity Vault ───────────────────────────────────
+  - type: pserv
+    name: markova-auth-service
+    env: docker
+    plan: starter
+    region: ohio
+    dockerfilePath: services/auth-service/Dockerfile
+    dockerContext: .
+    envVars:
+      - fromGroup: markova-prod-core
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 5001
+      - key: AUTH_MODE
+        value: hybrid
+      - key: DB_POOL_MAX
+        value: 6
+      - key: JWT_PRIVATE_KEY_B64
+        sync: false
+
+  # ── Private Mesh: Tenant & Billing Service ───────────────────────────────────
+  - type: pserv
+    name: markova-tenant-service
+    env: docker
+    plan: starter
+    region: ohio
+    dockerfilePath: services/tenant-service/Dockerfile
+    dockerContext: .
+    envVars:
+      - fromGroup: markova-prod-core
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 5002
+      - key: DB_POOL_MAX
+        value: 4
+
+  # ── Private Mesh: Agent Studio & Configuration ───────────────────────────────
+  - type: pserv
+    name: markova-agent-builder
+    env: docker
+    plan: starter
+    region: ohio
+    dockerfilePath: services/agent-builder/Dockerfile
+    dockerContext: .
+    envVars:
+      - fromGroup: markova-prod-core
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 5003
+      - key: DB_POOL_MAX
+        value: 4
+      - key: ORCHESTRATOR_URL
+        value: https://markova-orchestrator.onrender.com
+
+  # ── Private Mesh: Isolated Outbound Webhook Egress Sandbox ───────────────────
+  - type: pserv
+    name: markova-tool-engine
+    env: docker
+    plan: starter
+    region: ohio
+    dockerfilePath: services/tool-engine/Dockerfile
+    dockerContext: .
+    envVars:
+      - fromGroup: markova-prod-core
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 5004
+      - key: DB_POOL_MAX
+        value: 4
+
+  # ── Private Mesh: Isolated Document Parser & Hybrid pgvector RAG ─────────────
+  - type: pserv
+    name: markova-knowledge-service
+    env: docker
+    plan: starter
+    region: ohio
+    dockerfilePath: services/knowledge-service/Dockerfile
+    dockerContext: .
+    envVars:
+      - fromGroup: markova-prod-core
+      - key: ENVIRONMENT
+        value: production
+      - key: PORT
+        value: 5006
+      - key: DB_POOL_MAX_SIZE
+        value: 6
+
+  # ── Experimental Voice Playground (Preserved — Isolated from Production) ─────
   - type: web
-    name: markova-ai-backend
+    name: markova-ai-backend-us
     env: docker
     plan: free
     region: ohio
@@ -57,7 +173,7 @@ services:
       - key: PORT
         value: 10000
       - key: BASE_URL
-        value: https://markova-ai-backend.onrender.com
+        value: https://markova-ai-backend-us.onrender.com
       - key: LLM_MAX_TOKENS
         value: 120
       - key: TTS_SAMPLE_RATE

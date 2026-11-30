@@ -5,9 +5,12 @@
   "workspaces": [
     "apps/admin-dashboard",
     "apps/client-dashboard",
-    "services/*",
-    "packages/*",
-    "workers/*"
+    "services/api-gateway",
+    "services/auth-service",
+    "services/tenant-service",
+    "services/agent-builder",
+    "services/tool-engine",
+    "packages/*"
   ],
   "scripts": {
     "dev": "docker-compose up",

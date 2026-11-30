@@ -1,22 +1,36 @@
+require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const { Pool } = require('pg');
 const TenantGuard = require('../../kernel/identity/tenant-guard');
 const TenantDb = require('../../kernel/identity/tenant-db');
+const serviceAuth = require('../../kernel/identity/service-auth');
 const requestLogger = require('../../kernel/identity/request-logger');
 const PromptRegistry = require('./prompt_registry');
-require('dotenv').config();
+
+// Fail-closed startup validation (P0-SEC-009 / F-09)
+if (require.main === module) {
+  serviceAuth.validateConfig();
+}
 
 const app = express();
 const PORT = process.env.PORT || 5003;
 
-app.use(cors());
-app.use(express.json());
+const { buildCorsOptions, applyExpressSecurityHeaders } = require('../../kernel/security/cors-options');
 
-// Postgres Connection Pool with retries
+applyExpressSecurityHeaders(app);
+app.use(cors(buildCorsOptions()));
+app.use(express.json({ limit: '512kb' }));
+
+// Postgres Connection Pool tuned for Supavisor :6543 budget (ADR-10)
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_URL?.includes('localhost') ? false : { rejectUnauthorized: false }
+  max: parseInt(process.env.DB_POOL_MAX || '4', 10),
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000,
+  ssl: (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes('localhost') || process.env.DATABASE_URL.includes('127.0.0.1') || process.env.DATABASE_URL.includes('@postgres:') || process.env.DATABASE_URL.includes('@pgbouncer:'))
+    ? false
+    : { rejectUnauthorized: false }
 });
 
 const tenantDb = new TenantDb(pool);

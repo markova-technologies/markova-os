@@ -1,61 +1,123 @@
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const axios = require('axios');
 const SecurityContext = require('./security-context');
+const serviceAuth = require('./service-auth');
 
-let cachedPublicKey = null;
 const AUTH_SERVICE_URL = process.env.AUTH_SERVICE_URL || 'http://auth-service:5001';
+const JWKS_TTL_MS = 5 * 60 * 1000;
 
-async function getPublicKey() {
-  if (cachedPublicKey) return cachedPublicKey;
+let jwksByKid = new Map();
+let fallbackPublicKey = null;
+let jwksFetchedAt = 0;
+
+async function refreshJwks(force = false) {
+  const now = Date.now();
+  if (!force && jwksFetchedAt > 0 && now - jwksFetchedAt < JWKS_TTL_MS) {
+    return;
+  }
+  if (process.env.AUTH_PUBLIC_KEY) {
+    fallbackPublicKey = process.env.AUTH_PUBLIC_KEY.replace(/\\n/g, '\n');
+  }
   try {
-    const response = await axios.get(`${AUTH_SERVICE_URL}/api/auth/public-key`);
-    cachedPublicKey = response.data.publicKey;
-    return cachedPublicKey;
+    const resp = await axios.get(`${AUTH_SERVICE_URL}/v1/auth/.well-known/jwks.json`, { timeout: 3500 });
+    const keys = resp.data?.keys;
+    if (Array.isArray(keys) && keys.length > 0) {
+      const next = new Map();
+      for (const jwk of keys) {
+        if (jwk.kid && jwk.kty === 'RSA') {
+          const pem = crypto.createPublicKey({ key: jwk, format: 'jwk' }).export({ type: 'spki', format: 'pem' }).toString();
+          next.set(jwk.kid, pem);
+          if (!fallbackPublicKey) fallbackPublicKey = pem;
+        }
+      }
+      if (next.size > 0) {
+        jwksByKid = next;
+        jwksFetchedAt = now;
+        return;
+      }
+    }
+  } catch {}
+
+  try {
+    const resp = await axios.get(`${AUTH_SERVICE_URL}/v1/auth/public-key`, { timeout: 3500 });
+    if (resp.data?.publicKey) {
+      fallbackPublicKey = resp.data.publicKey;
+      if (resp.data.kid) jwksByKid.set(resp.data.kid, resp.data.publicKey);
+      jwksFetchedAt = now;
+    }
   } catch (err) {
-    console.error('Failed to fetch public key from Auth Service:', err.message);
-    throw new Error('Authentication unavailable');
+    if (!fallbackPublicKey && jwksByKid.size === 0) {
+      throw new Error('Authentication JWKS unavailable');
+    }
   }
 }
 
+async function verifyBearerRs256(token) {
+  const decodedHeader = jwt.decode(token, { complete: true });
+  const alg = decodedHeader?.header?.alg;
+  const kid = decodedHeader?.header?.kid;
+  if (alg !== 'RS256') {
+    throw new Error('Only RS256 Markova JWTs are accepted');
+  }
+  await refreshJwks(false);
+  let pubKey = (kid && jwksByKid.get(kid)) || fallbackPublicKey;
+  if (kid && !jwksByKid.has(kid)) {
+    await refreshJwks(true);
+    pubKey = jwksByKid.get(kid) || fallbackPublicKey;
+  }
+  if (!pubKey) throw new Error('No RSA public key available');
+  try {
+    return jwt.verify(token, pubKey, { algorithms: ['RS256'] });
+  } catch (err) {
+    await refreshJwks(true);
+    const refreshed = (kid && jwksByKid.get(kid)) || fallbackPublicKey;
+    if (!refreshed || refreshed === pubKey) throw err;
+    return jwt.verify(token, refreshed, { algorithms: ['RS256'] });
+  }
+}
+
+function timingSafeHexEqual(aHex, bHex) {
+  if (!aHex || !bHex || aHex.length !== bHex.length) return false;
+  if (!/^[0-9a-fA-F]+$/.test(aHex) || !/^[0-9a-fA-F]+$/.test(bHex)) return false;
+  return crypto.timingSafeEqual(Buffer.from(aHex, 'hex'), Buffer.from(bHex, 'hex'));
+}
+
+/**
+ * Fail-closed Internal Tenant Context Guard (P0-SEC-009 / F-09 / F-23).
+ * Accepts ONLY:
+ *   1. Cryptographically signed API Gateway / internal service headers (`x-gateway-sig` + 60s window), OR
+ *   2. Valid RS256 Markova JWT verified via JWKS (`kid` rotation-aware).
+ * Zero hardcoded fallback secrets, zero demo-token bypasses, zero unsigned dev header trust.
+ */
 async function TenantGuard(req, res, next) {
   try {
     const authHeader = req.headers.authorization;
     let context = null;
 
-    // 1. Check for signed internal headers from API Gateway first
     const headerTenantId = req.headers['x-tenant-id'] || req.headers['x-company-id'];
     const sig = req.headers['x-gateway-sig'];
 
     if (headerTenantId && sig) {
-      const tenantId   = headerTenantId;
-      const userId     = req.headers['x-user-id'] || 'api-key-auth';
-      const ts         = req.headers['x-gateway-timestamp'];
-      const secret = process.env.SERVICE_AUTH_SECRET || process.env.JWT_SECRET || (process.env.NODE_ENV !== 'production' ? 'markova-service-auth-secret-change-in-prod' : null);
+      const secrets = serviceAuth._resolveSecrets();
+      const tenantId = headerTenantId;
+      const userId = req.headers['x-user-id'] || 'api-key-auth';
+      const ts = req.headers['x-gateway-timestamp'];
 
-      if (!secret) {
-        console.error('TenantGuard: SERVICE_AUTH_SECRET must be set in production');
-        return res.status(500).json({ error: 'Internal Server Error: Missing service secret configuration' });
+      if (!ts || !Number.isFinite(Number(ts))) {
+        return res.status(401).json({ error: 'Missing or invalid gateway timestamp' });
       }
-
-      if (!ts || !sig) {
-        return res.status(401).json({ error: 'Missing gateway authentication signature' });
-      }
-
-      // Replay attack protection: reject tokens older than 5 minutes (allow 10s clock skew)
-      if (Math.abs(Date.now() - parseInt(ts, 10)) > 300_000) {
+      if (Math.abs(Date.now() - Number(ts)) > 60_000) {
         return res.status(401).json({ error: 'Gateway signature expired' });
       }
 
       const expectedPayload = `${tenantId}:${userId}:${ts}`;
-      const crypto = require('crypto');
-      const expectedSig = crypto
-        .createHmac('sha256', secret)
-        .update(expectedPayload)
-        .digest('hex');
+      const matched = secrets.some((sec) => {
+        const expectedSig = crypto.createHmac('sha256', sec).update(expectedPayload).digest('hex');
+        return timingSafeHexEqual(sig, expectedSig);
+      });
 
-      const sigBuf  = Buffer.from(sig, 'utf8');
-      const expBuf  = Buffer.from(expectedSig, 'utf8');
-      if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      if (!matched) {
         console.error(`⚠️ TenantGuard: gateway signature mismatch for tenant ${tenantId}`);
         return res.status(401).json({ error: 'Invalid gateway signature' });
       }
@@ -66,57 +128,26 @@ async function TenantGuard(req, res, next) {
         sessionId: req.headers['x-session-id'],
         role: req.headers['x-role'] || 'api',
         permissions: req.headers['x-permissions'] ? req.headers['x-permissions'].split(',') : ['*'],
-        traceId: req.headers['x-trace-id']
+        traceId: req.headers['x-request-id'] || req.headers['x-trace-id'],
       });
-    }
-    // 2. Direct Bearer token authentication (legacy or direct microservice calls)
-    else if (authHeader && authHeader.startsWith('Bearer ')) {
-      const token = authHeader.split(' ')[1];
-      const isProduction = process.env.NODE_ENV === 'production';
-      if (!isProduction && token === 'demo-token') {
-        const tenantId = headerTenantId || '00000000-0000-0000-0000-000000000000';
-        context = new SecurityContext({
-          tenantId,
-          userId: 'demo-user',
-          role: 'owner',
-          permissions: ['*'],
-        });
-      } else {
-        try {
-          const publicKey = await getPublicKey();
-          const decoded = jwt.verify(token, publicKey, { algorithms: ['RS256'] });
-          context = SecurityContext.fromJWT(decoded, req);
-        } catch (jwtErr) {
-          console.warn('TenantGuard RS256 token verification failed:', jwtErr.message);
-          return res.status(401).json({ error: 'Unauthorized: Invalid token' });
-        }
+    } else if (authHeader && authHeader.startsWith('Bearer ')) {
+      const token = authHeader.slice(7).trim();
+      try {
+        const decoded = await verifyBearerRs256(token);
+        context = SecurityContext.fromJWT(decoded, req);
+      } catch (jwtErr) {
+        console.warn('TenantGuard RS256 token verification failed:', jwtErr.message);
+        return res.status(401).json({ error: 'Unauthorized: Invalid token' });
       }
-    }
-    // 3. Fallback for internal developer sandbox / test tenant header
-    else if (headerTenantId && process.env.NODE_ENV !== 'production') {
-      const tenantId = headerTenantId;
-      context = new SecurityContext({
-        tenantId,
-        userId: req.headers['x-user-id'] || 'dev-user',
-        role: req.headers['x-role'] || 'owner',
-        permissions: ['*']
-      });
     }
 
     if (!context) {
-      return res.status(401).json({ error: 'Unauthorized: Missing Security Context' });
+      return res.status(401).json({ error: 'Unauthorized: Missing signed Security Context' });
     }
 
-    // This throws if tenantId is missing
     context.validate();
-
-    // Attach to request
     req.securityContext = context;
 
-    // We can't automatically run SET app.current_tenant here because pg connections 
-    // are pulled from a pool per-query, not per-request. 
-    // It is up to the service handler to wrap the transaction with the tenant setting.
-    // However, if we expose a helper here it makes it easier:
     req.withTenantDb = async (pool, callback) => {
       const client = await pool.connect();
       try {
@@ -133,7 +164,7 @@ async function TenantGuard(req, res, next) {
       }
     };
 
-    next();
+    return next();
   } catch (err) {
     console.error('TenantGuard Error:', err.message);
     return res.status(403).json({ error: 'Forbidden: Invalid Security Context' });

@@ -67,7 +67,7 @@ def is_garbage_transcription(text: str) -> bool:
 
     if garbage_chars >= 2:
         return True
-    if '' in text or '\ufffd' in text:
+    if '\ufffd' in text:
         return True
     
     # Check for repetitive characters

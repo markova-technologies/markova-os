@@ -116,6 +116,14 @@ export default function CompaniesManagement() {
   };
 
   const handleImpersonateCompany = async (tenant) => {
+    const reason = window.prompt(
+      `Audited Tenant Impersonation for "${tenant.name}".\nEnter support ticket or audit reason (minimum 10 characters):`
+    );
+    if (!reason || reason.trim().length < 10) {
+      if (reason !== null) alert('Impersonation cancelled: an audit reason of at least 10 characters is required.');
+      return;
+    }
+
     try {
       const token = localStorage.getItem('admin_token');
       const response = await fetch(`${API_BASE}/v1/auth/admin/impersonate`, {
@@ -124,20 +132,19 @@ export default function CompaniesManagement() {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
         },
-        body: JSON.stringify({ targetCompanyId: tenant.id })
+        body: JSON.stringify({ targetCompanyId: tenant.id, reason: reason.trim() })
       });
 
       if (!response.ok) {
         const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.error || 'Failed to impersonate tenant');
+        throw new Error(errData.error || 'Failed to issue impersonation code');
       }
 
       const data = await response.json();
-      localStorage.setItem('token', data.token);
-      localStorage.setItem('user', JSON.stringify(data.user));
-      
-      const clientUrl = import.meta.env.VITE_CLIENT_DASHBOARD_URL || 'http://localhost:3000';
-      window.location.href = `${clientUrl}/app`;
+      // P0-DEF-022 / F-22: Pass 60s single-use code via URL fragment (#) so it never leaks in Referer/logs
+      // and is redeemed cleanly on the client-dashboard origin via POST /v1/auth/impersonation/redeem.
+      const clientUrl = (import.meta.env.VITE_CLIENT_DASHBOARD_URL || 'http://localhost:5173').replace(/\/+$/, '');
+      window.open(`${clientUrl}/auth/impersonate#code=${encodeURIComponent(data.code)}`, '_blank', 'noopener');
     } catch (err) {
       alert(err.message);
     }

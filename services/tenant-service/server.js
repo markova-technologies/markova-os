@@ -1,3 +1,4 @@
+require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const { Pool } = require('pg');
@@ -7,19 +8,29 @@ const TenantGuard = require('../../kernel/identity/tenant-guard');
 const TenantDb = require('../../kernel/identity/tenant-db');
 const serviceAuth = require('../../kernel/identity/service-auth');
 const requestLogger = require('../../kernel/identity/request-logger');
-require('dotenv').config();
+
+// Fail-closed startup validation (P0-SEC-009 / F-09)
+serviceAuth.validateConfig();
 
 const app = express();
 app.use(requestLogger);
 const PORT = process.env.PORT || 5002;
 
-app.use(cors());
-app.use(express.json());
+const { buildCorsOptions, applyExpressSecurityHeaders } = require('../../kernel/security/cors-options');
 
-// Postgres Connection Pool with retries
+applyExpressSecurityHeaders(app);
+app.use(cors(buildCorsOptions()));
+app.use(express.json({ limit: '512kb' }));
+
+// Postgres Connection Pool tuned for Supavisor :6543 budget (ADR-10)
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_URL?.includes('localhost') ? false : { rejectUnauthorized: false }
+  max: parseInt(process.env.DB_POOL_MAX || '4', 10),
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000,
+  ssl: (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes('localhost') || process.env.DATABASE_URL.includes('127.0.0.1') || process.env.DATABASE_URL.includes('@postgres:') || process.env.DATABASE_URL.includes('@pgbouncer:'))
+    ? false
+    : { rejectUnauthorized: false }
 });
 
 // Redis client setup
@@ -693,24 +704,38 @@ app.post('/api/tenant/webhooks', async (req, res) => {
   try {
     const ctx = req.securityContext;
     const { environment = 'test', webhook_url } = req.body;
-    
+
     if (!webhook_url) return res.status(400).json({ error: 'webhook_url is required' });
     if (environment !== 'test' && environment !== 'live') {
       return res.status(400).json({ error: 'environment must be "test" or "live"' });
     }
 
+    // P0-SEC-010 (F-10): Enforce SSRF validation on developer webhook registration
+    const { validateAndResolveWebhookUrl } = require('../../kernel/security/safe-http');
+    const urlCheck = await validateAndResolveWebhookUrl(webhook_url);
+    if (!urlCheck.valid) {
+      return res.status(400).json({ error: `SSRF Blocked: ${urlCheck.reason}` });
+    }
+
     const { randomBytes } = require('crypto');
-    const secret_key = 'whsec_' + randomBytes(32).toString('hex');
+    const rawSecret = 'whsec_' + randomBytes(32).toString('hex');
+    let storedSecret = rawSecret;
+    if (process.env.VAULT_MASTER_KEY) {
+      const { LocalVault } = require('../../kernel/identity/secret-vault');
+      const vault = new LocalVault(pool);
+      storedSecret = await vault.encryptEnvelope(ctx.tenantId, rawSecret);
+    }
 
     const result = await tenantDb.query(ctx,
       `INSERT INTO developer_webhooks (company_id, environment, webhook_url, secret_key)
        VALUES ($1, $2, $3, $4)
-       ON CONFLICT (company_id, environment) 
-       DO UPDATE SET webhook_url = EXCLUDED.webhook_url, updated_at = CURRENT_TIMESTAMP
-       RETURNING id, environment, webhook_url, secret_key, created_at, updated_at`,
-      [ctx.tenantId, environment, webhook_url, secret_key]
+       ON CONFLICT (company_id, environment)
+       DO UPDATE SET webhook_url = EXCLUDED.webhook_url, secret_key = EXCLUDED.secret_key, updated_at = CURRENT_TIMESTAMP
+       RETURNING id, environment, webhook_url, created_at, updated_at`,
+      [ctx.tenantId, environment, webhook_url, storedSecret]
     );
-    res.status(201).json(result.rows[0]);
+    // Return raw signing secret ONCE at creation (stored encrypted in DB — P0-SEC-012)
+    res.status(201).json({ ...result.rows[0], secret_key: rawSecret });
   } catch (error) {
     console.error('Create Webhook Error:', error);
     res.status(500).json({ error: 'Internal Server Error' });
@@ -1323,6 +1348,87 @@ app.post('/api/tenant/onboarding/training/chat', async (req, res) => {
       shared_model_improvement: false,
     },
   });
+});
+
+// Right to Erasure Endpoint (Ethiopian Data Protection Proclamation No. 1321/2024 / INSA Privacy)
+// Strictly scoped to authenticated tenant `owner`/`admin` via RLS transaction + immutable audit log.
+app.post(['/api/tenant/privacy/delete', '/api/privacy/delete'], async (req, res) => {
+  const ctx = req.securityContext;
+  const role = String(ctx?.role || '').toLowerCase();
+  if (!['owner', 'admin'].includes(role)) {
+    return res.status(403).json({ error: 'Forbidden: Only tenant owner or admin can execute Right to Erasure.' });
+  }
+
+  const { caller_phone, call_id, reason = 'data_subject_erasure_request' } = req.body || {};
+  const cleanPhone = caller_phone ? String(caller_phone).trim() : null;
+  const cleanCallId = call_id ? String(call_id).trim() : null;
+  if (!cleanPhone && !cleanCallId) {
+    return res.status(400).json({ error: 'caller_phone or call_id is required for privacy erasure.' });
+  }
+
+  try {
+    const summary = await tenantDb.transaction(ctx, async (client) => {
+      const deleted = { calls_scrubbed: 0, transcripts_deleted: 0, caller_memory_deleted: 0, crm_contacts_deleted: 0 };
+
+      if (cleanCallId) {
+        const cRes = await client.query(
+          `UPDATE calls SET transcript = '[ERASED]', recording_url = NULL, summary = '[ERASED]'
+           WHERE id = $1 AND company_id = $2`,
+          [cleanCallId, ctx.tenantId]
+        );
+        deleted.calls_scrubbed += cRes.rowCount || 0;
+        const tRes = await client.query(
+          `DELETE FROM transcripts WHERE call_id = $1`,
+          [cleanCallId]
+        ).catch(() => ({ rowCount: 0 }));
+        deleted.transcripts_deleted += tRes.rowCount || 0;
+      }
+
+      if (cleanPhone) {
+        const cRes = await client.query(
+          `UPDATE calls SET transcript = '[ERASED]', recording_url = NULL, summary = '[ERASED]', caller_number = '[ERASED]'
+           WHERE caller_number = $1 AND company_id = $2`,
+          [cleanPhone, ctx.tenantId]
+        );
+        deleted.calls_scrubbed += cRes.rowCount || 0;
+
+        const mRes = await client.query(
+          `DELETE FROM caller_memory WHERE caller_phone = $1 AND company_id = $2`,
+          [cleanPhone, ctx.tenantId]
+        ).catch(() => ({ rowCount: 0 }));
+        deleted.caller_memory_deleted += mRes.rowCount || 0;
+
+        const crmRes = await client.query(
+          `DELETE FROM crm_contacts WHERE phone = $1 AND company_id = $2`,
+          [cleanPhone, ctx.tenantId]
+        ).catch(() => ({ rowCount: 0 }));
+        deleted.crm_contacts_deleted += crmRes.rowCount || 0;
+      }
+
+      // Immutable WORM audit trail (never stores raw deleted PII phone — stores SHA-256 hash)
+      const subjectHash = crypto
+        .createHash('sha256')
+        .update(`${ctx.tenantId}:${cleanPhone || ''}:${cleanCallId || ''}`)
+        .digest('hex');
+      await client.query(
+        `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id, new_value)
+         VALUES ($1, $2, 'PRIVACY_ERASURE', 'data_subject', NULL, $3)`,
+        [ctx.tenantId, ctx.userId || null, JSON.stringify({ subject_hash: subjectHash, reason, summary: deleted })]
+      );
+
+      return deleted;
+    });
+
+    res.status(200).json({
+      success: true,
+      tenant_id: ctx.tenantId,
+      erasure_summary: summary,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    console.error('Privacy Erasure Error:', error);
+    res.status(500).json({ error: 'Internal Server Error during privacy erasure' });
+  }
 });
 
 // Health check

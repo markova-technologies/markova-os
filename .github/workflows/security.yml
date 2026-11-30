@@ -2,7 +2,7 @@ name: Security Scan & OWASP CI/CD Gate
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, develop, 'feat/**']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -24,6 +24,24 @@ jobs:
           base: ${{ github.event.repository.default_branch }}
           extra_args: --only-verified
 
+  docker-hygiene-gate:
+    name: Docker Build Context & Non-Root Gate (SEC-TC-08 / SEC-TC-28)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Verify .dockerignore Prevents Secret Leakage (SEC-TC-08)
+        run: bash scripts/ci/verify-docker-clean.sh markova-auth-canary:ci services/auth-service/Dockerfile
+
+      - name: Verify Non-Root Container Users & Hardened Compose Prod Ports (SEC-TC-11 / SEC-TC-28)
+        run: |
+          for svc in api-gateway auth-service tenant-service agent-builder tool-engine knowledge-service orchestrator; do
+            grep -E '^USER (node|10001)$' "services/$svc/Dockerfile" || { echo "FAIL: services/$svc/Dockerfile missing non-root USER"; exit 1; }
+          done
+          REDIS_PASSWORD=ci_dummy_pass POSTGRES_PASSWORD=ci_dummy_pass SERVICE_AUTH_SECRET=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef VAULT_MASTER_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef TELEPHONY_WEBHOOK_SECRET=0123456789abcdef0123456789abcdef \
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml config --quiet
+
   sast:
     name: Semgrep SAST (OWASP Top 10)
     runs-on: ubuntu-latest
@@ -44,7 +62,7 @@ jobs:
           SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
 
   dependency-audit:
-    name: Dependency Vulnerability Audit
+    name: Blocking Dependency Vulnerability Audit (F-29)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
@@ -55,17 +73,20 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Python Dependency Audit (pip-audit)
+      - name: Python Dependency Audit (pip-audit — fail-closed)
         run: |
           pip install --upgrade pip pip-audit
-          pip-audit -r services/orchestrator/requirements.txt || true
+          pip-audit -r services/orchestrator/requirements.txt
+          pip-audit -r services/knowledge-service/requirements.txt
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
 
-      - name: Client Dashboard Audit
+      - name: Node Workspaces Audit (fail-closed on high/critical)
         run: |
-          cd apps/client-dashboard
-          npm audit --audit-level=high || true
+          for dir in services/api-gateway services/auth-service services/tenant-service services/agent-builder services/tool-engine apps/client-dashboard apps/admin-dashboard; do
+            echo "Auditing $dir..."
+            (cd "$dir" && npm audit --omit=dev --audit-level=high)
+          done

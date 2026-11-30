@@ -1,22 +1,54 @@
 import './tracing'; // Must be the absolute first import for OpenTelemetry
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
+import { getRequiredServiceAuthSecret } from './service-auth.util';
 const { createProxyMiddleware } = require('http-proxy-middleware');
 import rateLimit from 'express-rate-limit';
-import * as jwt from 'jsonwebtoken';
 
 async function bootstrap() {
+  // Fail-closed startup validation (P0-SEC-009 / F-09)
+  getRequiredServiceAuthSecret();
+
   // Proxy gateway: do not parse bodies here — multipart uploads and raw streams
   // must reach upstream services intact (express-http-proxy streams them).
   const app = await NestFactory.create(AppModule, { bodyParser: false });
-  // Helmet for security headers
+  // Hardened INSA/OWASP HTTP Security Headers (HSTS, CSP, Frameguard, Referrer-Policy, Permissions-Policy)
   const helmet = require('helmet');
-  app.use(helmet());
+  app.use(
+    helmet({
+      hsts: {
+        maxAge: 31536000,
+        includeSubDomains: true,
+        preload: true,
+      },
+      frameguard: { action: 'deny' },
+      noSniff: true,
+      hidePoweredBy: true,
+      referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+      contentSecurityPolicy: {
+        useDefaults: true,
+        directives: {
+          defaultSrc: ["'self'"],
+          scriptSrc: ["'self'"],
+          objectSrc: ["'none'"],
+          frameAncestors: ["'none'"],
+          baseUri: ["'self'"],
+          formAction: ["'self'"],
+        },
+      },
+    }),
+  );
+  app.use((_req: any, res: any, next: any) => {
+    res.setHeader('Permissions-Policy', 'geolocation=(), camera=(), microphone=(self), payment=()');
+    res.removeHeader('X-Powered-By');
+    next();
+  });
 
   // Trust reverse proxy (Render, Cloudflare) for accurate client IP identification
   const expressApp = app.getHttpAdapter().getInstance();
   if (expressApp && typeof expressApp.set === 'function') {
     expressApp.set('trust proxy', 1);
+    expressApp.disable('x-powered-by');
   }
 
   // CORS configuration: whitelist dashboard and production domains with ALLOWED_ORIGINS env

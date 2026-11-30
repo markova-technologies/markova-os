@@ -1,0 +1,182 @@
+name: Strix Security Validation & Pentest Gate
+
+on:
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 2 * * *' # Nightly 02:00 UTC full combined scan
+  push:
+    tags:
+      - 'v*.*.*-rc*'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Scan mode (pr-quick | nightly-standard | rc-deep)'
+        required: false
+        default: 'pr-quick'
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  # ── Pull Request Diff-Scoped White-Box Gate (`strix 1.7.0`) ────────────────
+  strix-pr-diff:
+    name: Strix PR Quick Diff Scan
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.event.inputs.mode == 'pr-quick')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Strix 1.7.0
+        run: pip install --no-cache-dir strix==1.7.0
+
+      - name: Create Isolated Read-Write Disposable Worktree (Never Scan Live Checkout)
+        run: |
+          mkdir -p /tmp/strix-wt
+          git worktree add --detach /tmp/strix-wt HEAD
+
+      - name: Execute Strix PR Diff Scan & Enforce Dual Gate (exit == 0 AND status == completed)
+        env:
+          STRIX_LLM: ${{ secrets.STRIX_LLM || 'openai/gpt-4o' }}
+          LLM_API_KEY: ${{ secrets.STRIX_LLM_API_KEY }}
+        run: |
+          set +e
+          strix -n -t /tmp/strix-wt \
+            --scan-mode quick \
+            --scope-mode diff \
+            --diff-base origin/main \
+            --instruction-file scripts/security/strix-whitebox-instructions.md \
+            --fail-on high \
+            --max-turns 60 \
+            --max-budget 2.50
+          STRIX_EXIT=$?
+          set -e
+
+          RUN_DIR=$(ls -dt strix_runs/* 2>/dev/null | head -n 1)
+          if [ -z "$RUN_DIR" ] || [ ! -f "$RUN_DIR/run.json" ]; then
+            echo "::error::Strix produced no run.json evidence!"
+            exit 1
+          fi
+
+          python scripts/ci/strix-to-sarif.py --run-dir "$RUN_DIR" --output strix-pr.sarif --require-completed
+          python scripts/ci/scrub-artifacts.py "$RUN_DIR"
+
+          if [ "$STRIX_EXIT" -ne 0 ]; then
+            echo "::error::Strix PR scan failed with exit code $STRIX_EXIT"
+            exit "$STRIX_EXIT"
+          fi
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always() && hashFiles('strix-pr.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: strix-pr.sarif
+
+      - name: Upload Strix Markdown & Evidence Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: strix-pr-report
+          path: |
+            strix_runs/
+            strix-pr.sarif
+          retention-days: 14
+
+      - name: Clean Up Disposable Worktree
+        if: always()
+        run: git worktree remove --force /tmp/strix-wt || true
+
+  # ── Nightly / RC Combined Source + Isolated Docker Dynamic Pentest ──────────
+  strix-combined-dynamic:
+    name: Strix Combined Source + Isolated Docker Pentest
+    if: >
+      github.event_name == 'schedule' ||
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.mode != 'pr-quick')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Strix 1.7.0
+        run: pip install --no-cache-dir strix==1.7.0
+
+      - name: Boot Isolated Security Testbed (Profile C — 127.0.0.1:18000 ONLY)
+        run: |
+          docker compose -p markova-sec -f docker-compose.security-test.yml --profile full up -d --build --wait
+          curl -fsS http://127.0.0.1:18000/health
+
+      - name: Create Isolated Disposable Worktree
+        run: git worktree add --detach /tmp/strix-wt HEAD
+
+      - name: Run Combined White-Box + Black-Box Pentest & Enforce Dual Gate
+        env:
+          STRIX_LLM: ${{ secrets.STRIX_LLM || 'openai/gpt-4o' }}
+          LLM_API_KEY: ${{ secrets.STRIX_LLM_API_KEY }}
+        run: |
+          SCAN_MODE="standard"
+          FAIL_ON="high"
+          MAX_TURNS="180"
+          MAX_BUDGET="10.00"
+          if [[ "${{ github.ref }}" == refs/tags/v* ]] || [[ "${{ github.event.inputs.mode }}" == "rc-deep" ]]; then
+            SCAN_MODE="deep"
+            FAIL_ON="medium"
+            MAX_TURNS="300"
+            MAX_BUDGET="25.00"
+          fi
+
+          set +e
+          strix -n \
+            -t /tmp/strix-wt \
+            -t http://host.docker.internal:18000 \
+            --scan-mode "$SCAN_MODE" \
+            --scope-mode full \
+            --instruction-file scripts/security/strix-blackbox-tenant-b.md \
+            --fail-on "$FAIL_ON" \
+            --max-turns "$MAX_TURNS" \
+            --max-budget "$MAX_BUDGET"
+          STRIX_EXIT=$?
+          set -e
+
+          RUN_DIR=$(ls -dt strix_runs/* 2>/dev/null | head -n 1)
+          python scripts/ci/strix-to-sarif.py --run-dir "$RUN_DIR" --output strix-combined.sarif --require-completed
+          python scripts/ci/scrub-artifacts.py "$RUN_DIR"
+
+          if [ "$STRIX_EXIT" -ne 0 ]; then
+            echo "::error::Strix combined pentest failed with exit code $STRIX_EXIT"
+            exit "$STRIX_EXIT"
+          fi
+
+      - name: Upload SARIF
+        if: always() && hashFiles('strix-combined.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: strix-combined.sarif
+
+      - name: Upload Security Closure Evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: strix-combined-evidence
+          path: |
+            strix_runs/
+            strix-combined.sarif
+          retention-days: 90
+
+      - name: Tear Down Isolated Testbed & Worktree
+        if: always()
+        run: |
+          docker compose -p markova-sec -f docker-compose.security-test.yml --profile full down --volumes --remove-orphans || true
+          git worktree remove --force /tmp/strix-wt || true

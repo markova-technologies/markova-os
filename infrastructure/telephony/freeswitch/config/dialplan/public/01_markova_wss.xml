@@ -1,0 +1,12 @@
+<!-- Markova OS — Option A Inbound Ethio Telecom SIP -> Bidirectional WSS Dialplan (ADR-09 / P0-VOIP-015) -->
+<include>
+  <extension name="markova_ai_wss_inbound">
+    <condition field="destination_number" expression="^(\+?[0-9]{4,15})$">
+      <action application="set" data="hangup_after_bridge=true"/>
+      <action application="set" data="continue_on_fail=false"/>
+      <action application="set" data="USE_WSS_STREAM=true"/>
+      <!-- Invokes hardened shell-free Lua controller which validates caller_id & starts uuid_audio_fork WSS -->
+      <action application="lua" data="ai_agent_handler.lua"/>
+    </condition>
+  </extension>
+</include>

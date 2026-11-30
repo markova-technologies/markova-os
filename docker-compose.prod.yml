@@ -1,44 +1,53 @@
-# Production overrides — apply with:
-# docker-compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+# Markova OS — Hardened Production Compose Overrides (P0-INF-008 / F-08)
+# Apply with: docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+# SECURITY: Uses Compose `ports: !reset []` so ZERO database, Redis, or internal service ports bind to host.
 
-version: '3.8'
 services:
-  # Remove all direct port bindings from internal services.
-  # Only the API gateway is the public entry point.
+  postgres:
+    ports: !reset []
+
+  redis:
+    ports: !reset []
+
   auth-service:
-    ports: []
+    ports: !reset []
+    environment:
+      - NODE_ENV=production
 
   tenant-service:
-    ports: []
+    ports: !reset []
+    environment:
+      - NODE_ENV=production
 
   agent-builder:
-    ports: []
+    ports: !reset []
+    environment:
+      - NODE_ENV=production
 
   tool-engine:
-    ports: []
+    ports: !reset []
+    environment:
+      - NODE_ENV=production
 
   knowledge-service:
-    ports: []
-
-  connector-hub:
-    ports: []
+    ports: !reset []
+    environment:
+      - ENVIRONMENT=production
 
   orchestrator:
-    ports: []
+    ports: !reset []
+    environment:
+      - ENVIRONMENT=production
+      - RUN_MIGRATIONS_ON_BOOT=false
 
-  capability-registry:
-    ports: []
-
-  planner-service:
-    ports: []
-
-  voice-runtime:
-    ports: []
-
-  voice-runtime-go:
-    ports: []
-
-  # Only the gateway is externally accessible
+  # Only the API gateway binds locally behind a host TLS reverse proxy (Nginx / Caddy / Cloudflare Tunnel)
   api-gateway:
-    ports:
-      - "443:8000"   # HTTPS termination via reverse proxy (nginx/Cloudflare)
+    ports: !override
+      - "127.0.0.1:8000:8000"
+    environment:
+      - NODE_ENV=production
+      - ENABLE_DEMO_AUTH=false
+
+networks:
+  mesh_internal:
+    internal: true

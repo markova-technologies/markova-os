@@ -63,6 +63,8 @@ const Sidebar = ({ onLogout, isOpen, toggleMenu }) => {
     }
   }, [location.pathname]);
 
+  const enableV2Modules = import.meta.env.VITE_ENABLE_V2_MODULES === 'true';
+
   // Navigation menu items with granular RBAC permission assignments
   const rawMenuItems = [
     {
@@ -88,12 +90,12 @@ const Sidebar = ({ onLogout, isOpen, toggleMenu }) => {
           icon: BookOpen,
           requiredPermission: 'knowledge:read'
         },
-        {
+        ...(enableV2Modules ? [{
           title: 'Governance',
           path: ROUTES.governance,
           icon: Shield,
           requiredPermission: 'governance:read'
-        }
+        }] : [])
       ]
     },
     {
@@ -108,12 +110,12 @@ const Sidebar = ({ onLogout, isOpen, toggleMenu }) => {
       icon: Key,
       requiredPermission: 'keys:read'
     },
-    {
+    ...(enableV2Modules ? [{
       title: 'Integration Hub',
       path: ROUTES.integrations,
       icon: Plug,
       requiredPermission: 'integrations:read'
-    },
+    }] : []),
     {
       title: 'Call Center',
       path: ROUTES.callCenter,

@@ -1,0 +1,81 @@
+# Markova OS — Root Docker Build Context Exclusions (P0-SEC-005 / F-05)
+# NEVER allow local secrets, private keys, SQLite DBs, Git metadata, or playground code into Docker images.
+
+# Environment & Secret Files (ZERO .env* files ever enter image layers)
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Cryptographic Keys & Certificates
+*.pem
+**/*.pem
+*.key
+**/*.key
+*.p12
+**/*.p12
+*.pfx
+**/*.pfx
+*.crt
+**/*.crt
+
+# Local Databases & Test Artifacts
+*.db
+**/*.db
+*.db-journal
+**/*.db-journal
+*.sqlite
+**/*.sqlite
+*.sqlite3
+**/*.sqlite3
+audit_findings_*.json
+artifacts/
+strix_runs/
+.strix/
+brag-output/
+
+# VCS, IDE & Agent Metadata
+.git
+.gitignore
+.vscode
+.idea
+.agents
+.claude
+.cursor
+
+# Dependencies & Build Caches (installed cleanly inside container)
+node_modules
+**/node_modules
+dist
+**/dist
+build
+**/build
+.next
+**/.next
+coverage
+**/coverage
+.venv
+**/.venv
+venv
+**/venv
+__pycache__
+**/__pycache__
+*.pyc
+**/*.pyc
+*.pyo
+**/*.pyo
+npm-debug.log*
+yarn-error.log*
+
+# Non-Production, Playground & Quarantined Directories
+ai call center/
+_quarantine/
+research-repos/
+docs/
+apps/
+*.md
+**/*.md
+*.zip
+**/*.zip
+*.tar
+*.tar.gz
