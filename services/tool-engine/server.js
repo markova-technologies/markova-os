@@ -7,6 +7,7 @@ const EventBus = require('../../kernel/events/bus');
 const { EventTypes } = require('../../kernel/events/registry');
 const TenantGuard = require('../../kernel/identity/tenant-guard');
 const TenantDb = require('../../kernel/identity/tenant-db');
+const { wrapPoolWithRls } = require('../../kernel/identity/rls-pool');
 const serviceAuth = require('../../kernel/identity/service-auth');
 const requestLogger = require('../../kernel/identity/request-logger');
 const {
@@ -30,8 +31,8 @@ app.use(cors(buildCorsOptions()));
 app.use(express.json({ limit: '512kb' }));
 app.use(requestLogger);
 
-// Postgres Connection Pool tuned for Supavisor :6543 budget (ADR-10)
-const pool = new Pool({
+// Postgres Connection Pool tuned for Supavisor :6543 budget (ADR-10) + AsyncLocalStorage FORCE RLS
+const pool = wrapPoolWithRls(new Pool({
   connectionString: process.env.DATABASE_URL,
   max: parseInt(process.env.DB_POOL_MAX || '4', 10),
   idleTimeoutMillis: 30000,
@@ -39,7 +40,7 @@ const pool = new Pool({
   ssl: (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes('localhost') || process.env.DATABASE_URL.includes('127.0.0.1') || process.env.DATABASE_URL.includes('@postgres:') || process.env.DATABASE_URL.includes('@pgbouncer:'))
     ? false
     : { rejectUnauthorized: false }
-});
+}));
 const tenantDb = new TenantDb(pool);
 
 // Unauthenticated health check for orchestration and cloud probes
@@ -213,7 +214,7 @@ function startRetryWorker() {
 
 function planAllowsExecution(plan) {
   const p = String(plan || 'starter').toLowerCase();
-  return p === 'pro' || p === 'plus';
+  return p === 'pro' || p === 'plus' || p === 'enterprise';
 }
 
 function thresholdForAction(workflowSettings, actionType) {
@@ -247,10 +248,31 @@ async function executeToolHandler(req, res, toolIdOverride) {
   const confidence = Number(req.body.confidence ?? payload.confidence ?? 1);
   const actionType = req.body.action_type || payload.action_type || 'default';
   const callId = req.body.call_id || payload.call_id || null;
+  const agentId = req.body.agent_id || req.body.agentId || payload.agent_id || payload.agentId || null;
 
   if (!toolId) return res.status(400).json({ error: 'Tool ID is required' });
 
   try {
+    // Defense-in-depth per-agent tool RBAC check (P0-SEC-013 / SEC-TC-17)
+    if (agentId) {
+      const assignRes = await tenantDb.query(
+        ctx,
+        'SELECT 1 FROM agent_tools WHERE agent_id = $1 AND tool_id = $2 LIMIT 1',
+        [agentId, toolId]
+      );
+      if (assignRes.rows.length === 0) {
+        await writeToolAudit(ctx, companyId, userId, 'TOOL_RBAC_DENIED', toolId, {
+          agent_id: agentId,
+          call_id: callId,
+          reason: 'Agent is not authorized to invoke this tool (missing agent_tools assignment)',
+        });
+        return res.status(403).json({
+          error: 'Forbidden: Agent is not authorized to invoke this tool',
+          code: 'TOOL_RBAC_DENIED',
+        });
+      }
+    }
+
     const companyRes = await tenantDb.query(
       ctx,
       'SELECT plan, workflow_settings FROM companies WHERE id = $1',
@@ -375,6 +397,20 @@ async function executeToolHandler(req, res, toolIdOverride) {
         response: responseData,
       });
     } catch (err) {
+      if (err && (err.code === 'SSRF_BLOCKED' || err.code === 'SSRF_REDIRECT_BLOCKED')) {
+        await writeToolAudit(ctx, companyId, userId, 'TOOL_SSRF_BLOCKED', toolId, {
+          plan,
+          action_type: actionType,
+          call_id: callId,
+          reason: err.message,
+        });
+        return res.status(422).json({
+          success: false,
+          executed: false,
+          code: err.code,
+          error: err.message,
+        });
+      }
       console.error(`Tool Execution Failed: ${err.message}. Enqueueing retry job...`);
 
       await writeToolAudit(ctx, companyId, userId, 'TOOL_FAILED', toolId, {

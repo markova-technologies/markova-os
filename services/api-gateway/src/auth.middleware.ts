@@ -34,6 +34,7 @@ const ROUTE_PERMISSION_MAP: Array<{ pattern: RegExp; method?: string; permission
   { pattern: /^\/v1\/teams(\/.*)?$/, permission: 'agents:update' },
 
   // Knowledge & RAG
+  { pattern: /^\/v1\/knowledge\/search$/, method: 'POST', permission: 'knowledge:read' },
   { pattern: /^\/v1\/knowledge(\/.*)?$/, method: 'POST', permission: 'knowledge:create' },
   { pattern: /^\/v1\/knowledge(\/.*)?$/, method: 'PUT', permission: 'knowledge:update' },
   { pattern: /^\/v1\/knowledge(\/.*)?$/, method: 'DELETE', permission: 'knowledge:delete' },
@@ -513,16 +514,12 @@ export class AuthMiddleware implements NestMiddleware {
       });
     }
 
-    // 6. Default-Deny RBAC Enforcement on /v1/* for non-owner tenant users (P0-SEC-009 / F-28)
+    // 6. Default-Deny Route Allowlist & RBAC Enforcement on /v1/* (P0-SEC-009 / F-28 / SEC-TC-27)
+    // Quarantined or unmapped /v1/* routes are denied with 403 for ALL tenant callers (including owner & API keys).
     const userRole = (tenantContext.role || '').toLowerCase();
     const isOwner = userRole === 'owner' || tenantContext.permissions?.includes('*');
 
-    if (
-      !isAdminProtectedPath &&
-      !isOwner &&
-      tenantContext.role !== 'api' &&
-      path.startsWith('/v1/')
-    ) {
+    if (!isAdminProtectedPath && path.startsWith('/v1/')) {
       const match = ROUTE_PERMISSION_MAP.find((m) => {
         const matchesPath = m.pattern.test(path);
         const matchesMethod = !m.method || m.method === req.method.toUpperCase();
@@ -536,7 +533,7 @@ export class AuthMiddleware implements NestMiddleware {
         });
       }
 
-      if (match.permission !== '__authenticated__') {
+      if (!isOwner && tenantContext.role !== 'api' && match.permission !== '__authenticated__') {
         const hasPerm = tenantContext.permissions && tenantContext.permissions.includes(match.permission);
         if (!hasPerm) {
           return res.status(HttpStatus.FORBIDDEN).json({

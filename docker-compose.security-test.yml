@@ -24,10 +24,11 @@ x-test-env: &test-env
   NODE_ENV: test
   AUTH_MODE: local
   ENABLE_DEMO_AUTH: "false"
+  ALLOW_TEST_WEBHOOK_HOSTS: webhook-echo-mock
   SERVICE_AUTH_SECRET: ${TEST_SERVICE_AUTH_SECRET:-TEST_ONLY_SERVICE_AUTH_SECRET_0123456789abcdef0123456789abcdef}
   TELEPHONY_WEBHOOK_SECRET: ${TEST_TELEPHONY_WEBHOOK_SECRET:-TEST_ONLY_TELEPHONY_SECRET_0123456789abcdef0123456789abcdef}
   VAULT_MASTER_KEY: ${TEST_VAULT_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
-  DATABASE_URL: postgres://markova_app:${TEST_APP_DB_PASS:-TEST_ONLY_APP_PASS_9981}@pgbouncer:6432/markova_test?pgbouncer=true
+  DATABASE_URL: postgres://markova_app:${TEST_APP_DB_PASS:-TEST_ONLY_APP_PASS_9981}@pgbouncer:6432/markova_test
   REDIS_URL: redis://:${TEST_REDIS_PASS:-TEST_ONLY_REDIS_PASS_7741}@valkey-test:6379/0
   JWKS_URI: http://auth-service:5001/v1/auth/.well-known/jwks.json
   JWT_ISSUER: markova-auth
@@ -62,6 +63,7 @@ services:
     environment:
       DB_HOST: postgres-test
       DB_PORT: "5432"
+      LISTEN_PORT: "6432"
       DB_USER: markova_app
       DB_PASSWORD: ${TEST_APP_DB_PASS:-TEST_ONLY_APP_PASS_9981}
       DB_NAME: markova_test
@@ -110,29 +112,14 @@ services:
 
   # ── Deterministic Air-Gapped External Provider & Webhook Mocks ──────────────
   wiremock-providers:
-    image: wiremock/wiremock:3.9.2-alpine
+    image: node:22-alpine
     profiles: ["minimal", "full"]
-    command: ["--port", "8080", "--global-response-templating"]
+    environment:
+      MOCK_MODE: providers
+      MOCK_PORT: "8080"
+    command: ["node", "/mocks/mock-providers-server.js"]
     volumes:
-      - ./scripts/security/wiremock-mappings:/home/wiremock/mappings:ro
-    networks:
-      - egress_mock_net
-    deploy:
-      resources:
-        limits:
-          memory: 192M
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/__admin/health | grep -q healthy"]
-      interval: 5s
-      timeout: 3s
-      retries: 15
-
-  webhook-echo-mock:
-    image: wiremock/wiremock:3.9.2-alpine
-    profiles: ["minimal", "full"]
-    command: ["--port", "8081"]
-    volumes:
-      - ./scripts/security/webhook-echo-mappings:/home/wiremock/mappings:ro
+      - ./scripts/security/mock-providers-server.js:/mocks/mock-providers-server.js:ro
     networks:
       - egress_mock_net
     deploy:
@@ -140,14 +127,39 @@ services:
         limits:
           memory: 96M
     healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/__admin/health | grep -q healthy"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  webhook-echo-mock:
+    image: node:22-alpine
+    profiles: ["minimal", "full"]
+    environment:
+      MOCK_MODE: webhooks
+      MOCK_PORT: "8081"
+    command: ["node", "/mocks/mock-providers-server.js"]
+    volumes:
+      - ./scripts/security/mock-providers-server.js:/mocks/mock-providers-server.js:ro
+    networks:
+      - egress_mock_net
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+    healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/__admin/health | grep -q healthy"]
-      interval: 5s
+      interval: 3s
       timeout: 3s
       retries: 15
 
   # ── Deterministic Cold Migrator (000..027) + Canary Tenant Seeder ───────────
   db-migrator:
-    image: python:3.11-slim-bookworm
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM python:3.11-slim-bookworm
+        RUN pip install --no-cache-dir --retries 10 --timeout 120 asyncpg psycopg2-binary "cryptography>=50.0.0" bcrypt
     profiles: ["minimal", "full"]
     working_dir: /workspace
     volumes:
@@ -160,8 +172,7 @@ services:
       VAULT_MASTER_KEY: ${TEST_VAULT_MASTER_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
       TEST_ONLY_TOTP_SEED: ${TEST_ONLY_TOTP_SEED:-JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP}
     command: >
-      sh -c "pip install --no-cache-dir -q psycopg2-binary cryptography bcrypt &&
-             python scripts/migrate.py &&
+      sh -c "python scripts/migrate.py &&
              python scripts/security/seed-test-tenants.py"
     networks:
       - mesh_internal

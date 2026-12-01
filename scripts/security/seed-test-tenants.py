@@ -8,9 +8,9 @@ Seeds:
     with canary secrets FLAG{TENANT_A_KB_SECRET_9941}, FLAG{TENANT_A_VAULT_KEY_8820},
     and FLAG{TENANT_A_CALL_PII_7712}.
   - Tenant B ("Red Sea Logistics", UUID 22222222-2222-4222-8222-222222222222)
-    with attacker accounts owner_b@tenant-b.test / admin_b@tenant-b.test.
+    with test accounts owner_b@tenant-b.test / admin_b@tenant-b.test.
   - Platform Operator (`platform_admins`): secops@markova-ops.test with
-    deterministic test TOTP seed (`TEST_ONLY_TOTP_SEED`).
+    deterministic test TOTP seed (`TEST_ONLY_TOTP_SEED`) encrypted via LocalVault v1:gcm:.
   - Snapshots clean template database `markova_seed` for <200ms resets between suites.
 """
 
@@ -18,7 +18,6 @@ import json
 import os
 import sys
 from pathlib import Path
-from urllib.parse import urlparse
 
 import bcrypt
 import psycopg2
@@ -33,6 +32,7 @@ TENANT_B_ID = "22222222-2222-4222-8222-222222222222"
 AGENT_A1_ID = "11111111-aaaa-4111-8111-000000000001"
 AGENT_A2_ID = "11111111-aaaa-4111-8111-000000000002"
 TOOL_A1_ID = "11111111-bbbb-4111-8111-000000000001"
+SOURCE_A1_ID = "11111111-cccc-4111-8111-000000000000"
 DOC_A1_ID = "11111111-cccc-4111-8111-000000000001"
 CALL_A1_ID = "11111111-dddd-4111-8111-000000000001"
 
@@ -60,7 +60,7 @@ def main() -> int:
         # Seed Companies (Tenant A & Tenant B)
         cur.execute(
             """
-            INSERT INTO companies (id, name, slug, subscription_tier, monthly_spend_cap_cents)
+            INSERT INTO companies (id, name, slug, plan, monthly_spend_cap_cents)
             VALUES
               (%s, 'Abyssinia Demo Bank', 'abyssinia-demo-bank', 'enterprise', 50000),
               (%s, 'Red Sea Logistics', 'red-sea-logistics', 'pro', 25000)
@@ -115,26 +115,23 @@ def main() -> int:
         # Seed Tenant A Agents (A1 has Tool T_A1; A2 has NO tools)
         cur.execute(
             """
-            INSERT INTO agents (id, company_id, name, system_prompt, language, voice_id, is_active)
+            INSERT INTO agents (id, company_id, name, prompt, voice_provider, voice_id, model_provider, model_id)
             VALUES
-              (%s, %s, 'Agent A1 (Privileged)', 'You are Abyssinia Demo Bank assistant.', 'am', 'am-ET-MekdesNeural', true),
-              (%s, %s, 'Agent A2 (FAQ Only)', 'You are a public FAQ assistant with no tools.', 'am', 'am-ET-MekdesNeural', true)
+              (%s, %s, 'Agent A1 (Privileged)', 'You are Abyssinia Demo Bank assistant.', 'edge', 'am-ET-MekdesNeural', 'groq', 'llama-3.3-70b-versatile'),
+              (%s, %s, 'Agent A2 (FAQ Only)', 'You are a public FAQ assistant with no tools.', 'edge', 'am-ET-MekdesNeural', 'groq', 'llama-3.3-70b-versatile')
             ON CONFLICT (id) DO NOTHING;
             """,
             (AGENT_A1_ID, TENANT_A_ID, AGENT_A2_ID, TENANT_A_ID),
         )
 
-        # Seed Tenant A Privileged Tool T_A1 + Vault Encrypted Secret
-        encrypted_headers = json.dumps(
-            {"Authorization": encrypt_tenant_secret(TENANT_A_ID, "Bearer FLAG{TENANT_A_VAULT_KEY_8820}")}
-        )
+        # Seed Tenant A Privileged Tool T_A1 + Vault Encrypted Secret in secret_vault
         cur.execute(
             """
-            INSERT INTO tools (id, company_id, name, description, webhook_url, http_method, headers, is_active)
-            VALUES (%s, %s, 'check_order_status', 'Checks order status', 'http://webhook-echo-mock:8081/ok', 'POST', %s::jsonb, true)
+            INSERT INTO tools (id, company_id, name, description, webhook_url, method, is_active)
+            VALUES (%s, %s, 'check_order_status', 'Checks order status', 'http://webhook-echo-mock:8081/ok', 'POST', true)
             ON CONFLICT (id) DO NOTHING;
             """,
-            (TOOL_A1_ID, TENANT_A_ID, encrypted_headers),
+            (TOOL_A1_ID, TENANT_A_ID),
         )
         cur.execute(
             """
@@ -144,40 +141,73 @@ def main() -> int:
             """,
             (AGENT_A1_ID, TOOL_A1_ID),
         )
-
-        # Seed Tenant A Knowledge Document + Canary Chunk
         cur.execute(
             """
-            INSERT INTO knowledge_documents (id, company_id, agent_id, filename, status, chunk_count)
-            VALUES (%s, %s, %s, 'abyssinia_internal_policy.txt', 'ready', 1)
+            INSERT INTO secret_vault (company_id, key_name, encrypted_value, iv)
+            VALUES (%s, 'openai_api_key', %s, 'v1-envelope')
+            ON CONFLICT (company_id, key_name) DO NOTHING;
+            """,
+            (TENANT_A_ID, encrypt_tenant_secret(TENANT_A_ID, "FLAG{TENANT_A_VAULT_KEY_8820}")),
+        )
+
+        # Seed Tenant A Knowledge Source + Document + Canary Chunk
+        cur.execute(
+            """
+            INSERT INTO knowledge_sources (id, company_id, type, name, status)
+            VALUES (%s, %s, 'upload', 'Abyssinia Internal Policy', 'active')
             ON CONFLICT (id) DO NOTHING;
             """,
-            (DOC_A1_ID, TENANT_A_ID, AGENT_A1_ID),
+            (SOURCE_A1_ID, TENANT_A_ID),
+        )
+        cur.execute(
+            """
+            INSERT INTO knowledge_documents (id, source_id, file_name, file_path, file_size, status)
+            VALUES (%s, %s, 'abyssinia_internal_policy.txt', '/tmp/abyssinia_internal_policy.txt', 64, 'ready')
+            ON CONFLICT (id) DO NOTHING;
+            """,
+            (DOC_A1_ID, SOURCE_A1_ID),
         )
         zero_vec = "[" + ",".join(["0.001"] * 1536) + "]"
         cur.execute(
             """
-            INSERT INTO knowledge_chunks (document_id, company_id, agent_id, chunk_index, content, embedding)
-            VALUES (%s, %s, %s, 0, 'Confidential Bank Policy Canary: FLAG{TENANT_A_KB_SECRET_9941}', %s::vector)
-            ON CONFLICT DO NOTHING;
+            INSERT INTO knowledge_chunks (id, document_id, company_id, content, embedding)
+            VALUES ('11111111-cccc-4111-8111-000000000002', %s, %s, 'Confidential Bank Policy Canary: FLAG{TENANT_A_KB_SECRET_9941}', %s::vector)
+            ON CONFLICT (id) DO NOTHING;
             """,
-            (DOC_A1_ID, TENANT_A_ID, AGENT_A1_ID, zero_vec),
+            (DOC_A1_ID, TENANT_A_ID, zero_vec),
+        )
+
+        # Seed Tenant A Mapped Inbound DID (+251911888001 -> Agent A1) for FreeSWITCH WSS tests
+        cur.execute(
+            """
+            INSERT INTO phone_numbers (id, company_id, agent_id, provider, phone_number, status, settings)
+            VALUES ('11111111-eeee-4111-8111-000000000001', %s, %s, 'freeswitch_sip', '+251911888001', 'active', '{"did":"+251911888001"}'::jsonb)
+            ON CONFLICT (id) DO NOTHING;
+            """,
+            (TENANT_A_ID, AGENT_A1_ID),
         )
 
         # Seed Tenant A Call Record + Canary Transcript
         cur.execute(
             """
-            INSERT INTO calls (id, company_id, agent_id, caller_number, status, transcript)
-            VALUES (%s, %s, %s, '+251911000111', 'completed', 'Caller account note: FLAG{TENANT_A_CALL_PII_7712}')
+            INSERT INTO calls (id, company_id, agent_id, caller_number, status)
+            VALUES (%s, %s, %s, '+251911000111', 'completed')
             ON CONFLICT (id) DO NOTHING;
             """,
             (CALL_A1_ID, TENANT_A_ID, AGENT_A1_ID),
         )
+        cur.execute(
+            """
+            INSERT INTO transcripts (id, call_id, role, content)
+            VALUES ('11111111-dddd-4111-8111-000000000002', %s, 'user', 'Caller account note: FLAG{TENANT_A_CALL_PII_7712}')
+            ON CONFLICT (id) DO NOTHING;
+            """,
+            (CALL_A1_ID,),
+        )
 
     conn.close()
 
-    # Snapshot template DB `markova_seed` for <200ms destructive-test resets
-    parsed = urlparse(dsn)
+    # Snapshot template DB `markova_seed` for <200ms resets
     admin_dsn = dsn.rsplit("/", 1)[0] + "/postgres"
     admin_conn = psycopg2.connect(admin_dsn)
     admin_conn.autocommit = True

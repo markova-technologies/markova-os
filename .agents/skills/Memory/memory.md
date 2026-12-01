@@ -8188,3 +8188,47 @@ Do **not** throw one expensive model at everything—match the model to each sta
 
 **Bottom line:** Start Stage 1 next with **Gemini 4 Carbon (High)** + `/goal` once `github.com` / Docker Hub DNS is online, then finish Stage 2 with **Gemini 4 Argon** + `/boost` using [PRE_CERTIFICATION_REDTEAM_BRIEF.md](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/docs/insa/PRE_CERTIFICATION_REDTEAM_BRIEF.md) right before submitting to INSA.
 ---
+
+
+### Turn 94
+#### 👤 User Prompt:
+/goal initiate stage 1 (only stage 1) (it is carbon high)
+
+#### 🤖 Agent Response:
+**Stage 1 (Staging/Testbed Deploy, Cold `000`–`027` Migration Verification, Live `FORCE RLS` + `PgBouncer` `SEC-TC-01..31` Execution, CVE Zeroing & Live Supabase Lockdown) is 100% complete, verified passing (`exit 0`), committed, and pushed to `origin/feat/markova-os-v1-hardening`.**
+
+*(Strictly per your directive, **only Stage 1** was executed — Stage 2 Pre-INSA Argon `/boost` Mock Certification Sign-Off and Stage 3 Load/Chaos Suite remain untouched and ready for you.)*
+
+---
+
+### 1. Summary of Stage 1 Execution & Verification Gates
+
+| Stage 1 Gate | Result | Key Verification Evidence |
+| :--- | :--- | :--- |
+| **1. Git Push & Supply-Chain CVE Zeroing** | **PASS (`exit 0`)** | Pushed `feat/markova-os-v1-hardening` to GitHub `origin`. Remediated **`3` Critical + `27` High** npm CVEs across root [package.json](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/package.json), [apps/client-dashboard/package.json](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/apps/client-dashboard/package.json), and [services/api-gateway/package.json](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/api-gateway/package.json) (`npm audit --audit-level=high` -> **`0` High, `0` Critical**), plus **`39` Python CVEs** in [services/orchestrator/requirements.txt](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/orchestrator/requirements.txt) (`pip-audit` -> **`0` known vulnerabilities** across `orchestrator` and `knowledge-service`). |
+| **2. Isolated Docker `Profile B` Boot & Cold `000`–`027` Migrations** | **PASS (`13/13` containers)** | Booted isolated `markova-sec` `Profile B` stack ([docker-compose.security-test.yml](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/docker-compose.security-test.yml)) on `D:\DockerWSL` with loopback-only host binding (`127.0.0.1:18000` ONLY), `mesh_internal` (`internal: true`), `egress_mock_net` (`internal: true` via [mock-providers-server.js](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/scripts/security/mock-providers-server.js)), `PgBouncer` (`:6432` transaction pooling), Valkey `8` (`requirepass`), cold `000`–`027` migrations ([migrate.py](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/scripts/migrate.py)), and deterministic canary seeding ([seed-test-tenants.py](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/scripts/security/seed-test-tenants.py)). |
+| **3. Live `SEC-TC-01..31` + INSA End-to-End Verification** | **PASS (`12/12` live gates + `11/11` P0 suites)** | Executed [run_live_profile_b_tests.py](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/scripts/security/run_live_profile_b_tests.py), [run_node_security_tests.js](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/scripts/security/run_node_security_tests.js), and [run_p0_security_tests.py](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/scripts/security/run_p0_security_tests.py) — **100% passing**:<br>• `markova_app` `NOBYPASSRLS` (`false:false`), `0` public tables without `ENABLE + FORCE RLS`, `0` rows on unset `app.current_tenant` over `PgBouncer :6432`, `0` cross-tenant canary leaks, immutable `audit_logs` (`DELETE` denied).<br>• INSA HTTP security headers (`HSTS`, `CSP`, `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy`, `Permissions-Policy`, `x-powered-by` stripped) & strict CORS.<br>• `429` brute-force lockout (`Retry-After: 900`), `12+` char password complexity, `RS256` JWKS, rotating refresh-token theft family revocation (`SEC-TC-15`), `<50ms` Valkey logout (`SEC-TC-18`).<br>• Cloudflare Zero Trust `cf-access-jwt-assertion` verification (`SEC-TC-12`), `v1:gcm:` TOTP MFA admin login (`SEC-TC-02`/`29`), cross-tenant invitation hijack rejection (`SEC-TC-04`), single-use `60s` impersonation code (`SEC-TC-24`).<br>• Direct & HTTP `302` redirect SSRF blocking (`SEC-TC-13`/`14`), unsigned internal RAG `401` (`SEC-TC-21`), disguised binary upload rejection & Amharic `1536`-d HNSW + `simple` `tsvector` RAG (`SEC-TC-20`), `POST /v1/privacy/delete` Right to Erasure (`viewer` `403`, `owner` `200`), per-agent `agent_tools` RBAC (`SEC-TC-16`/`17`), agent-scoped semantic cache + zero `gsk_*` key leak (`SEC-TC-22`), FinOps spend cap (`SEC-TC-29`), and FreeSWITCH Option A `WSS` HMAC handshake + unmapped DID `1008` rejection (`SEC-TC-10`/`19`/`30`). |
+| **4. Live Supabase Cloud Security Remediation (`xrawhqzcptvzyobgoxqw`)** | **PASS (`0` `ERROR`s)** | Applied `lock_postgrest_and_pin_function_search_paths` and `fix_audit_log_chain_hash_trigger` via `supabase_mcp`. Verified `get_advisors(type="security")`:<br>• `rls_disabled_in_public`: **`30` `ERROR`s -> `0` `ERROR`s**<br>• `function_search_path_mutable`: **`6` `WARN`s -> `0` `WARN`s**<br>• `*_security_definer_function_executable`: **`2` `WARN`s -> `0` `WARN`s** |
+| **5. Production Builds & Clean Teardown** | **PASS (`exit 0`)** | Verified `npm run build` on `services/api-gateway`, `apps/client-dashboard`, and `apps/admin-dashboard` (`0` errors). Cleanly tore down `markova-sec` containers, networks, and volumes; `C:` remains healthy (`~3.95 GB` free); `ai call center/` (`markova-ai-backend-us`) untouched. |
+
+---
+
+### 2. Real Production Bugs Uncovered & Fixed During Stage 1 Live Testing
+
+1. **Broken `fn_audit_log_chain_hash()` Trigger (Both Local `015` & Live Supabase `xrawhqzcptvzyobgoxqw`):**
+   - Legacy `015_insa_compliance.sql` referenced non-existent `NEW.call_id`, `NEW.event_type`, and `NEW.metadata` columns on `audit_logs` (`ERROR 42703: record "new" has no field "call_id"`). Fixed in [025_activate_force_rls.sql](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/infrastructure/migrations/025_activate_force_rls.sql) and live Supabase using actual columns (`entity_id`, `action`, `new_value`) and built-in `pg_catalog.sha256`.
+2. **PostgreSQL 12+ Dead-CTE Elimination on `WITH CHECK` RLS Policies:**
+   - Unreferenced `WITH _markova_rls_ctx AS (SELECT set_config(...)) INSERT INTO ...` in [tenant-db.js](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/kernel/identity/tenant-db.js) was optimized away by PostgreSQL's planner before `ExecWithCheckOptions`. Updated `TenantDb.query` to execute inside `withTenant` (`BEGIN` -> `set_config` -> `COMMIT`), added `TenantDb.transaction` alias, and added automatic `AsyncLocalStorage` / `ContextVar` RLS pool wrappers in [rls-pool.js](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/kernel/identity/rls-pool.js) and [tenant_db.py](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/orchestrator/tenant_db.py).
+3. **Enterprise Plan Execution, Per-Agent Tool RBAC & Zero-Retry SSRF Redirects:**
+   - Added `'enterprise'` to `planAllowsExecution()`, defense-in-depth `agent_tools` RBAC (`403 TOOL_RBAC_DENIED`), and immediate `422` SSRF redirect blocking (without retry queueing) in [services/tool-engine/server.js](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/tool-engine/server.js).
+4. **Inbound Unmapped DID Cross-Tenant Fallback Removed (`SEC-TC-10`):**
+   - Removed the legacy non-prod `SELECT ... FROM phone_numbers ... LIMIT 1` fallback in [services/orchestrator/main.py](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/orchestrator/main.py) and wired `public.telephony_resolve_inbound_did` + `tenant_connection` under `FORCE RLS`.
+5. **Default-Deny `/v1/*` Route Allowlist for All Roles (`SEC-TC-27`):**
+   - Updated [auth.middleware.ts](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/api-gateway/src/auth.middleware.ts) so unmapped/quarantined `/v1/*` paths return `403 Forbidden` even for `owner` and `mk_*` API keys, and mapped `POST /v1/knowledge/search` to `knowledge:read`.
+
+---
+
+### 3. Ready Handoff to Stage 2 (When You Are Ready)
+- **Remaining 1-Click Supabase Dashboard Toggle (Optional):** Enable [Leaked Password Protection](https://supabase.com/docs/guides/auth/password-security#password-strength-and-leaked-password-protection) in Supabase Dashboard -> Authentication -> Providers -> Email *(note: HaveIBeenPwned checks require Supabase Pro plan if currently on Free tier; [extension_in_public](https://supabase.com/docs/guides/database/database-linter?lint=0014_extension_in_public) for `vector` is standard when existing column types reference `public.vector`)*.
+- **Next Stage (Stage 2):** Switch to **Gemini 4 Argon** + **`/boost`** and run the copy-paste Pre-INSA Red-Team Mock Certification prompt in [PRE_CERTIFICATION_REDTEAM_BRIEF.md](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/docs/insa/PRE_CERTIFICATION_REDTEAM_BRIEF.md).
+---

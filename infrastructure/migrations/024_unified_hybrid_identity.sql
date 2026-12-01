@@ -78,12 +78,22 @@ ALTER TABLE public.sessions ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_sessions_refresh_token_hash ON public.sessions (refresh_token_hash);
 CREATE INDEX IF NOT EXISTS idx_sessions_family_id ON public.sessions (family_id);
 
--- Hash any legacy plaintext refresh tokens in place and clear plaintext column
-UPDATE public.sessions
-SET refresh_token_hash = encode(digest(refresh_token, 'sha256'), 'hex'),
-    family_id = COALESCE(family_id, id),
-    refresh_token = NULL
-WHERE refresh_token IS NOT NULL AND refresh_token_hash IS NULL;
+-- Hash any legacy plaintext refresh tokens in place if legacy column exists
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'sessions' AND column_name = 'refresh_token'
+    ) THEN
+        EXECUTE $sql$
+            UPDATE public.sessions
+            SET refresh_token_hash = encode(pg_catalog.sha256(convert_to(refresh_token, 'UTF8')), 'hex'),
+                family_id = COALESCE(family_id, id),
+                refresh_token = NULL
+            WHERE refresh_token IS NOT NULL AND refresh_token_hash IS NULL
+        $sql$;
+    END IF;
+END $$;
 
 -- 5. Hashed Invitation Tokens (F-02 — store SHA-256 hash instead of plaintext token)
 DO $$
@@ -92,7 +102,7 @@ BEGIN
         ALTER TABLE public.invitations ADD COLUMN IF NOT EXISTS token_hash VARCHAR(64);
         CREATE INDEX IF NOT EXISTS idx_invitations_token_hash ON public.invitations (token_hash);
         UPDATE public.invitations
-        SET token_hash = encode(digest(token, 'sha256'), 'hex')
+        SET token_hash = encode(pg_catalog.sha256(convert_to(token, 'UTF8')), 'hex')
         WHERE token IS NOT NULL AND token_hash IS NULL;
     END IF;
 END $$;

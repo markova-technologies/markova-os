@@ -188,7 +188,11 @@ def normalize_database_url(url: str) -> str:
     (e.g., 'postgres.xrawhqzcptvzyobgoxqw') when connecting without SNI.
     If the username is just 'postgres' without a dot, auto-inject the project ref.
     """
-    if not url or "pooler.supabase.com" not in url:
+    if not url:
+        return url
+    # Strip Prisma-style ?pgbouncer=true query param so asyncpg does not reject unknown kwargs
+    url = url.replace("?pgbouncer=true&", "?").replace("&pgbouncer=true", "").replace("?pgbouncer=true", "")
+    if "pooler.supabase.com" not in url:
         return url
     project_ref = os.getenv("SUPABASE_PROJECT_REF")
     if not project_ref:
@@ -379,7 +383,8 @@ async def lifespan(app: FastAPI):
                 }
                 if use_ssl:
                     pool_kwargs["ssl"] = use_ssl
-                db_pool = await asyncpg.create_pool(effective_db_url, **pool_kwargs)
+                from tenant_db import RlsAsyncpgPool
+                db_pool = RlsAsyncpgPool(await asyncpg.create_pool(effective_db_url, **pool_kwargs))
                 app.state.db_pool = db_pool
                 knowledge_adapter = KnowledgeAdapter(db_pool)
                 tool_adapter = HttpToolAdapter(db_pool)
@@ -499,6 +504,18 @@ app.add_middleware(
     ],
     expose_headers=["x-request-id", "Idempotency-Key"],
 )
+
+
+@app.middleware("http")
+async def _bind_verified_tenant_rls_context(request: Request, call_next):
+    from tenant_db import current_tenant_var, set_current_tenant
+    cid = (request.headers.get("x-company-id") or request.headers.get("x-tenant-id") or "").strip()
+    has_internal_sig = bool(request.headers.get("x-gateway-sig") or request.headers.get("x-service-auth"))
+    token = set_current_tenant(cid if (cid and has_internal_sig) else None)
+    try:
+        return await call_next(request)
+    finally:
+        current_tenant_var.reset(token)
 
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
@@ -703,66 +720,57 @@ async def get_agent_by_phone(phone_number: str) -> Optional[dict]:
     unique_candidates = [c for c in dict.fromkeys(candidates) if c]
 
     try:
-        row = await db_pool.fetchrow(
-            """
-            SELECT 
-                pn.id as phone_number_id,
-                pn.phone_number,
-                pn.company_id,
-                pn.settings as phone_settings,
-                a.id as agent_id,
-                a.name as agent_name,
-                a.prompt,
-                a.voice_provider,
-                a.voice_id,
-                a.model_provider,
-                a.model_id
-            FROM phone_numbers pn
-            LEFT JOIN agents a ON a.id = pn.agent_id
-            WHERE pn.status = 'active'
-              AND (
-                  pn.phone_number = ANY($1::text[])
-                  OR (pn.settings->>'domain') = ANY($1::text[])
-                  OR (pn.settings->>'did') = ANY($1::text[])
-                  OR (pn.settings->>'extension') = ANY($1::text[])
-              )
-            ORDER BY 
-                CASE 
-                    WHEN pn.phone_number = ANY($1::text[]) THEN 1
-                    WHEN (pn.settings->>'did') = ANY($1::text[]) THEN 2
-                    ELSE 3
-                END ASC
-            LIMIT 1
-            """,
-            unique_candidates
-        )
-        if not row:
-            # Fallback for dev / single-tenant sandbox testing if no explicit match
-            env = os.getenv("ENVIRONMENT", os.getenv("NODE_ENV", "development")).lower()
-            if env != "production" or os.getenv("ALLOW_LOCAL_SIP_TEST", "false").lower() == "true":
-                row = await db_pool.fetchrow(
-                    """
-                    SELECT 
-                        pn.id as phone_number_id,
-                        pn.phone_number,
-                        pn.company_id,
-                        pn.settings as phone_settings,
-                        a.id as agent_id,
-                        a.name as agent_name,
-                        a.prompt,
-                        a.voice_provider,
-                        a.voice_id,
-                        a.model_provider,
-                        a.model_id
-                    FROM phone_numbers pn
-                    JOIN agents a ON a.id = pn.agent_id
-                    WHERE pn.status = 'active'
-                    ORDER BY pn.created_at DESC
-                    LIMIT 1
-                    """
-                )
-                if row:
-                    logger.warning("agent_phone_lookup_fallback_used", input_target=clean_target, matched_number=row["phone_number"])
+        from tenant_db import tenant_connection
+
+        resolved_company_id = None
+        for cand in unique_candidates:
+            did_hit = await db_pool.fetchrow(
+                "SELECT company_id, agent_id, phone_number FROM public.telephony_resolve_inbound_did($1)",
+                cand,
+            )
+            if did_hit and did_hit["company_id"]:
+                resolved_company_id = str(did_hit["company_id"])
+                break
+
+        if not resolved_company_id:
+            return None
+
+        async with tenant_connection(db_pool, resolved_company_id) as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT 
+                    pn.id as phone_number_id,
+                    pn.phone_number,
+                    pn.company_id,
+                    pn.settings as phone_settings,
+                    a.id as agent_id,
+                    a.name as agent_name,
+                    a.prompt,
+                    a.voice_provider,
+                    a.voice_id,
+                    a.model_provider,
+                    a.model_id
+                FROM phone_numbers pn
+                LEFT JOIN agents a ON a.id = pn.agent_id
+                WHERE pn.company_id = $2::uuid
+                  AND pn.status = 'active'
+                  AND (
+                      pn.phone_number = ANY($1::text[])
+                      OR (pn.settings->>'domain') = ANY($1::text[])
+                      OR (pn.settings->>'did') = ANY($1::text[])
+                      OR (pn.settings->>'extension') = ANY($1::text[])
+                  )
+                ORDER BY 
+                    CASE 
+                        WHEN pn.phone_number = ANY($1::text[]) THEN 1
+                        WHEN (pn.settings->>'did') = ANY($1::text[]) THEN 2
+                        ELSE 3
+                    END ASC
+                LIMIT 1
+                """,
+                unique_candidates,
+                uuid.UUID(resolved_company_id),
+            )
 
         if not row:
             return None
@@ -2344,6 +2352,8 @@ async def freeswitch_audio_fork_ws(websocket: WebSocket, call_uuid: str):
         return
 
     company_id = str(agent["company_id"])
+    from tenant_db import set_current_tenant
+    set_current_tenant(company_id)
     agent_id = str(agent.get("agent_id") or "")
 
     from finops import check_tenant_spend_allowed
@@ -2512,6 +2522,8 @@ async def handle_inbound_call(
     settings = _parse_phone_settings(agent.get("phone_settings"))
     phone_number_id = str(agent["phone_number_id"]) if agent.get("phone_number_id") else None
     company_id = str(agent["company_id"])
+    from tenant_db import set_current_tenant
+    set_current_tenant(company_id)
     agent_id = str(agent["agent_id"]) if agent.get("agent_id") else None
 
     # Pre-call FinOps hard spend cap enforcement (P0-DEF-021 / F-30)
@@ -3429,6 +3441,8 @@ async def handle_sip_response(
             return PlainTextResponse(status_code=404, content="Error: No active agent configured for dialed destination.")
         
         company_id = str(agent["company_id"])
+        from tenant_db import set_current_tenant
+        set_current_tenant(company_id)
         agent_id = str(agent.get("agent_id") or agent.get("id"))
         system_prompt = agent.get("prompt", "You are a helpful assistant.")
         system_prompt += "\n" + SYSTEM_TOOLS_PROMPT
@@ -4479,6 +4493,8 @@ async def handle_twilio_message(
         return PlainTextResponse(content="<Response></Response>", media_type="application/xml")
 
     company_id = str(agent["company_id"])
+    from tenant_db import set_current_tenant
+    set_current_tenant(company_id)
     session_id = From  # Use caller phone number as persistent session ID
 
     state = await get_conversation_state(session_id)

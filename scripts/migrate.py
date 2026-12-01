@@ -48,7 +48,7 @@ async def run_migrations(db_url: str, allow_pooler: bool, dry_run: bool) -> None
         print("No SQL migration files found.")
         return
 
-    ssl_mode = "require" if not any(h in db_url for h in ("localhost", "127.0.0.1", "postgres:")) else None
+    ssl_mode = "require" if not any(h in db_url for h in ("localhost", "127.0.0.1", "postgres:", "postgres-test:", "pgbouncer:")) else None
     conn = await asyncpg.connect(db_url, ssl=ssl_mode, statement_cache_size=0)
     try:
         await conn.execute("SELECT pg_advisory_lock($1)", LOCK_ID)

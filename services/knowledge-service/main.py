@@ -70,6 +70,7 @@ def _get_service_secrets() -> List[str]:
 DATABASE_URL = os.getenv("DATABASE_URL")
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL must be set in the environment.")
+DATABASE_URL = DATABASE_URL.replace("?pgbouncer=true&", "?").replace("&pgbouncer=true", "").replace("?pgbouncer=true", "")
 
 # Fail-closed startup secret check
 _get_service_secrets()

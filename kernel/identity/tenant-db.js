@@ -48,24 +48,16 @@ class TenantDb {
     }
   }
 
+  async transaction(securityContext, callback) {
+    return this.withTenant(securityContext, callback);
+  }
+
   /**
-   * Single-statement helper using a 1-RTT transaction-local CTE when safe,
-   * falling back to `withTenant` for statements that already begin with WITH or multiple statements.
+   * Executes a single statement inside a transaction-local `app.current_tenant` scope.
+   * NOTE: Never rely on an unreferenced `WITH _ctx AS (SELECT set_config(...))` CTE because
+   * PostgreSQL 12+ optimizes away unreferenced non-modifying CTEs before evaluating `WITH CHECK` RLS!
    */
   async query(securityContext, sql, params = []) {
-    const tenantId = this._validateTenantId(securityContext);
-    const trimmed = String(sql || '').trim();
-    const canUseCte =
-      Boolean(tenantId) &&
-      !trimmed.includes(';') &&
-      /^(SELECT|INSERT|UPDATE|DELETE)\b/i.test(trimmed);
-
-    if (canUseCte) {
-      const paramIndex = params.length + 1;
-      const cteSql = `WITH _markova_rls_ctx AS (SELECT set_config('app.current_tenant', $${paramIndex}, true)) ${trimmed}`;
-      return this.pool.query(cteSql, [...params, tenantId]);
-    }
-
     return this.withTenant(securityContext, (client) => client.query(sql, params));
   }
 }

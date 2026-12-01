@@ -3,6 +3,7 @@ const jwt = require('jsonwebtoken');
 const axios = require('axios');
 const SecurityContext = require('./security-context');
 const serviceAuth = require('./service-auth');
+const { runWithTenantContext } = require('./rls-pool');
 
 const AUTH_SERVICE_URL = process.env.AUTH_SERVICE_URL || 'http://auth-service:5001';
 const JWKS_TTL_MS = 5 * 60 * 1000;
@@ -164,7 +165,7 @@ async function TenantGuard(req, res, next) {
       }
     };
 
-    return next();
+    return runWithTenantContext(context.tenantId, () => next());
   } catch (err) {
     console.error('TenantGuard Error:', err.message);
     return res.status(403).json({ error: 'Forbidden: Invalid Security Context' });

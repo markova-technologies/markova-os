@@ -4,6 +4,7 @@ const cors = require('cors');
 const { Pool } = require('pg');
 const TenantGuard = require('../../kernel/identity/tenant-guard');
 const TenantDb = require('../../kernel/identity/tenant-db');
+const { wrapPoolWithRls } = require('../../kernel/identity/rls-pool');
 const serviceAuth = require('../../kernel/identity/service-auth');
 const requestLogger = require('../../kernel/identity/request-logger');
 const PromptRegistry = require('./prompt_registry');
@@ -22,8 +23,8 @@ applyExpressSecurityHeaders(app);
 app.use(cors(buildCorsOptions()));
 app.use(express.json({ limit: '512kb' }));
 
-// Postgres Connection Pool tuned for Supavisor :6543 budget (ADR-10)
-const pool = new Pool({
+// Postgres Connection Pool tuned for Supavisor :6543 budget (ADR-10) + AsyncLocalStorage FORCE RLS
+const pool = wrapPoolWithRls(new Pool({
   connectionString: process.env.DATABASE_URL,
   max: parseInt(process.env.DB_POOL_MAX || '4', 10),
   idleTimeoutMillis: 30000,
@@ -31,7 +32,7 @@ const pool = new Pool({
   ssl: (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes('localhost') || process.env.DATABASE_URL.includes('127.0.0.1') || process.env.DATABASE_URL.includes('@postgres:') || process.env.DATABASE_URL.includes('@pgbouncer:'))
     ? false
     : { rejectUnauthorized: false }
-});
+}));
 
 const tenantDb = new TenantDb(pool);
 

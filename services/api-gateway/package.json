@@ -17,7 +17,7 @@
     "@opentelemetry/resources": "^2.10.0",
     "@opentelemetry/sdk-node": "^0.221.0",
     "@opentelemetry/semantic-conventions": "^1.43.0",
-    "axios": "^1.7.9",
+    "axios": "^1.21.1",
     "dotenv": "^16.4.5",
     "express-http-proxy": "^2.0.0",
     "express-rate-limit": "^8.5.2",
@@ -39,5 +39,15 @@
     "@types/pg": "^8.20.1",
     "@types/uuid": "^10.0.0",
     "typescript": "^5.4.5"
+  },
+  "overrides": {
+    "axios": "^1.21.1",
+    "body-parser": "^1.20.9",
+    "glob": "^15.0.0",
+    "multer": "^2.5.0",
+    "picomatch": "^4.0.7",
+    "proxy-addr": "^2.0.8",
+    "tar": "^7.5.24",
+    "tmp": "^0.2.7"
   }
 }

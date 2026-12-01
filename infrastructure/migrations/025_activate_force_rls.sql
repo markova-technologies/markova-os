@@ -22,10 +22,60 @@ GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO markova_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO markova_app;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO markova_app;
 
--- 2. FinOps Pre-Call Spend Cap Column on Companies (F-30 / P0-DEF-021)
+-- 2. FinOps Pre-Call Spend Cap Column on Companies, Tool Active/Type Flags & Bridge Tables (F-30 / P0-DEF-021 / P0-SEC-013)
 ALTER TABLE public.companies ADD COLUMN IF NOT EXISTS monthly_spend_cap_cents INTEGER NOT NULL DEFAULT 10000;
+ALTER TABLE public.tools ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE public.tools ADD COLUMN IF NOT EXISTS type VARCHAR(50) DEFAULT 'webhook';
 
--- 3. Tamper-Proof Audit Log Permissions (F-04 / F-30)
+CREATE TABLE IF NOT EXISTS public.team_agents (
+    team_id UUID REFERENCES public.teams(id) ON DELETE CASCADE,
+    agent_id UUID REFERENCES public.agents(id) ON DELETE CASCADE,
+    PRIMARY KEY (team_id, agent_id)
+);
+
+CREATE TABLE IF NOT EXISTS public.commander_agents (
+    team_id UUID REFERENCES public.teams(id) ON DELETE CASCADE,
+    agent_id UUID REFERENCES public.agents(id) ON DELETE CASCADE,
+    PRIMARY KEY (team_id, agent_id)
+);
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.team_agents, public.commander_agents TO markova_app;
+
+-- 3. Tamper-Proof Audit Log Permissions & Fixed SHA-256 Hash-Chain Trigger (F-04 / F-30)
+-- Fixes legacy 015_insa_compliance.sql trigger bug (referenced non-existent NEW.call_id/event_type/metadata)
+-- and switches from pgcrypto.digest to built-in PostgreSQL 14+ pg_catalog.sha256.
+CREATE OR REPLACE FUNCTION public.fn_audit_log_chain_hash()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public, pg_temp
+AS $$
+DECLARE
+    prev_id UUID;
+    prev_hash TEXT;
+    entry_data TEXT;
+BEGIN
+    SELECT al.id, al.chain_hash
+      INTO prev_id, prev_hash
+      FROM public.audit_logs al
+     WHERE al.company_id IS NOT DISTINCT FROM NEW.company_id
+     ORDER BY al.created_at DESC, al.id DESC
+     LIMIT 1;
+
+    entry_data := CONCAT(
+        COALESCE(NEW.id::TEXT, ''), '|',
+        COALESCE(NEW.company_id::TEXT, ''), '|',
+        COALESCE(NEW.entity_id::TEXT, ''), '|',
+        COALESCE(NEW.action, ''), '|',
+        COALESCE(NEW.new_value::TEXT, ''), '|',
+        COALESCE(NEW.created_at::TEXT, ''), '|',
+        COALESCE(prev_hash, 'genesis')
+    );
+
+    NEW.chain_hash := encode(pg_catalog.sha256(convert_to(entry_data, 'UTF8')), 'hex');
+    NEW.prev_entry_id := prev_id;
+    RETURN NEW;
+END;
+$$;
+
 -- Runtime role can INSERT and SELECT its own tenant audit logs, NEVER UPDATE/DELETE/TRUNCATE.
 DO $$
 BEGIN
@@ -43,9 +93,10 @@ DECLARE
     tbl RECORD;
     pol RECORD;
     pol_name TEXT := 'markova_force_tenant_isolation';
+    tenant_expr TEXT;
 BEGIN
     FOR tbl IN
-        SELECT DISTINCT c.table_name
+        SELECT DISTINCT c.table_name, c.data_type
         FROM information_schema.columns c
         JOIN information_schema.tables t
           ON t.table_schema = c.table_schema AND t.table_name = c.table_name
@@ -64,19 +115,32 @@ BEGIN
             EXECUTE format('DROP POLICY IF EXISTS %I ON public.%I', pol.policyname, tbl.table_name);
         END LOOP;
 
+        IF tbl.data_type = 'uuid' THEN
+            tenant_expr := 'NULLIF(current_setting(''app.current_tenant'', true), '''')::uuid';
+        ELSE
+            tenant_expr := 'NULLIF(current_setting(''app.current_tenant'', true), '''')';
+        END IF;
+
         IF tbl.table_name = 'roles' THEN
             EXECUTE format(
                 'CREATE POLICY %I ON public.%I AS PERMISSIVE FOR ALL TO markova_app '
-                'USING (company_id IS NULL OR company_id = NULLIF(current_setting(''app.current_tenant'', true), '''')::uuid) '
-                'WITH CHECK (company_id = NULLIF(current_setting(''app.current_tenant'', true), '''')::uuid)',
-                pol_name, tbl.table_name
+                'USING (company_id IS NULL OR company_id = %s) '
+                'WITH CHECK (company_id = %s)',
+                pol_name, tbl.table_name, tenant_expr, tenant_expr
+            );
+        ELSIF tbl.table_name = 'audit_logs' THEN
+            EXECUTE format(
+                'CREATE POLICY %I ON public.%I AS PERMISSIVE FOR ALL TO markova_app '
+                'USING (company_id = %s) '
+                'WITH CHECK (company_id IS NULL OR company_id = %s)',
+                pol_name, tbl.table_name, tenant_expr, tenant_expr
             );
         ELSE
             EXECUTE format(
                 'CREATE POLICY %I ON public.%I AS PERMISSIVE FOR ALL TO markova_app '
-                'USING (company_id = NULLIF(current_setting(''app.current_tenant'', true), '''')::uuid) '
-                'WITH CHECK (company_id = NULLIF(current_setting(''app.current_tenant'', true), '''')::uuid)',
-                pol_name, tbl.table_name
+                'USING (company_id = %s) '
+                'WITH CHECK (company_id = %s)',
+                pol_name, tbl.table_name, tenant_expr, tenant_expr
             );
         END IF;
     END LOOP;
@@ -139,6 +203,14 @@ BEGIN
             EXECUTE 'CREATE POLICY markova_agent_ks_tenant ON public.agent_knowledge_sources AS PERMISSIVE FOR ALL TO markova_app '
                 'USING (EXISTS (SELECT 1 FROM public.agents a WHERE a.id = agent_knowledge_sources.agent_id AND a.company_id = NULLIF(current_setting(''app.current_tenant'', true), '''')::uuid)) '
                 'WITH CHECK (EXISTS (SELECT 1 FROM public.agents a WHERE a.id = agent_knowledge_sources.agent_id AND a.company_id = NULLIF(current_setting(''app.current_tenant'', true), '''')::uuid))';
+        ELSIF tbl.table_name = 'knowledge_documents' THEN
+            EXECUTE 'CREATE POLICY markova_kdocs_tenant ON public.knowledge_documents AS PERMISSIVE FOR ALL TO markova_app '
+                'USING (EXISTS (SELECT 1 FROM public.knowledge_sources ks WHERE ks.id = knowledge_documents.source_id AND ks.company_id = NULLIF(current_setting(''app.current_tenant'', true), '''')::uuid)) '
+                'WITH CHECK (EXISTS (SELECT 1 FROM public.knowledge_sources ks WHERE ks.id = knowledge_documents.source_id AND ks.company_id = NULLIF(current_setting(''app.current_tenant'', true), '''')::uuid))';
+        ELSIF tbl.table_name = 'transcripts' THEN
+            EXECUTE 'CREATE POLICY markova_transcripts_tenant ON public.transcripts AS PERMISSIVE FOR ALL TO markova_app '
+                'USING (EXISTS (SELECT 1 FROM public.calls c WHERE c.id = transcripts.call_id AND c.company_id = NULLIF(current_setting(''app.current_tenant'', true), '''')::uuid)) '
+                'WITH CHECK (EXISTS (SELECT 1 FROM public.calls c WHERE c.id = transcripts.call_id AND c.company_id = NULLIF(current_setting(''app.current_tenant'', true), '''')::uuid))';
         ELSE
             -- Join/system catalog tables (`sessions`, `platform_admins`, `permissions`, `role_permissions`, `user_roles`, etc.)
             -- Explicitly closed to `anon`/`authenticated`; accessible only to backend `markova_app`.
@@ -167,8 +239,8 @@ LANGUAGE sql
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
-    SELECT u.id, u.company_id, u.name, u.email, u.password_hash, u.role,
-           COALESCE(u.status, 'active')::varchar, COALESCE(u.permissions_version, 1)
+    SELECT u.id, u.company_id, u.name::varchar, u.email::varchar, u.password_hash::text, u.role::varchar,
+           COALESCE(u.status, 'active')::varchar, COALESCE(u.permissions_version, 1)::integer
     FROM public.users u
     WHERE LOWER(u.email) = LOWER(TRIM(p_email))
     LIMIT 1;
@@ -185,7 +257,7 @@ LANGUAGE sql
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
-    SELECT k.company_id, k.environment, k.status, COALESCE(c.plan, 'starter')::varchar
+    SELECT k.company_id, k.environment::varchar, COALESCE(k.status, 'active')::varchar, COALESCE(c.plan::text, 'starter')::varchar
     FROM public.tenant_api_keys k
     JOIN public.companies c ON c.id = k.company_id
     WHERE k.key_hash = p_key_hash AND k.status = 'active'
@@ -202,9 +274,21 @@ LANGUAGE sql
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
-    SELECT pn.company_id, pn.agent_id, pn.phone_number
+    SELECT pn.company_id, pn.agent_id, pn.phone_number::varchar
     FROM public.phone_numbers pn
-    WHERE pn.phone_number = TRIM(p_phone_number)
+    WHERE pn.status = 'active'
+      AND (
+          pn.phone_number = TRIM(p_phone_number)
+          OR (pn.settings->>'domain') = TRIM(p_phone_number)
+          OR (pn.settings->>'did') = TRIM(p_phone_number)
+          OR (pn.settings->>'extension') = TRIM(p_phone_number)
+      )
+    ORDER BY
+      CASE
+        WHEN pn.phone_number = TRIM(p_phone_number) THEN 1
+        WHEN (pn.settings->>'did') = TRIM(p_phone_number) THEN 2
+        ELSE 3
+      END ASC
     LIMIT 1;
 $$;
 
@@ -221,28 +305,66 @@ LANGUAGE sql
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
-    SELECT i.id, i.company_id, i.email, i.role_name, i.status, i.expires_at
+    SELECT i.id, i.company_id, i.email::varchar, i.role_name::varchar, COALESCE(i.status, 'pending')::varchar, i.expires_at::timestamptz
     FROM public.invitations i
     WHERE i.token_hash = p_token_hash
     LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION public.auth_lookup_session_tenant(p_refresh_hash TEXT)
+RETURNS TABLE (
+    session_id UUID,
+    company_id UUID
+)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+    SELECT s.id, s.company_id
+    FROM public.sessions s
+    WHERE s.refresh_token_hash = p_refresh_hash
+    LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION public.auth_check_slug_exists(p_slug TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+    SELECT EXISTS (
+        SELECT 1 FROM public.companies c WHERE c.slug = TRIM(p_slug)
+    );
 $$;
 
 REVOKE ALL ON FUNCTION public.auth_lookup_user_by_email(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.gateway_verify_api_key_hash(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.telephony_resolve_inbound_did(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.auth_lookup_invitation_by_hash(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.auth_lookup_session_tenant(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.auth_check_slug_exists(TEXT) FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION public.auth_lookup_user_by_email(TEXT) TO markova_app;
 GRANT EXECUTE ON FUNCTION public.gateway_verify_api_key_hash(TEXT) TO markova_app;
 GRANT EXECUTE ON FUNCTION public.telephony_resolve_inbound_did(TEXT) TO markova_app;
 GRANT EXECUTE ON FUNCTION public.auth_lookup_invitation_by_hash(TEXT) TO markova_app;
+GRANT EXECUTE ON FUNCTION public.auth_lookup_session_tenant(TEXT) TO markova_app;
+GRANT EXECUTE ON FUNCTION public.auth_check_slug_exists(TEXT) TO markova_app;
 
--- 7. Pin `search_path = public, pg_temp` on ALL existing public functions & revoke direct PostgREST RPC execute on `handle_new_user()`
+-- 7. Pin `search_path` on ALL existing public functions (preserving `extensions` schema on Supabase for `pgcrypto.digest`)
+--    & revoke direct PostgREST RPC execute on `handle_new_user()`
 -- Resolves all 6 `function_search_path_mutable` & 2 `*_security_definer_function_executable` Supabase Advisor findings!
 DO $$
 DECLARE
     fn RECORD;
+    safe_path TEXT;
 BEGIN
+    IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'extensions') THEN
+        safe_path := 'public, extensions, pg_temp';
+    ELSE
+        safe_path := 'public, pg_temp';
+    END IF;
+
     FOR fn IN
         SELECT p.oid::regprocedure AS sig, p.proname
         FROM pg_proc p
@@ -257,7 +379,7 @@ BEGIN
               'generate_company_slug'
           )
     LOOP
-        EXECUTE format('ALTER FUNCTION %s SET search_path = public, pg_temp', fn.sig);
+        EXECUTE format('ALTER FUNCTION %s SET search_path = %s', fn.sig, safe_path);
         IF fn.proname = 'handle_new_user' THEN
             EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', fn.sig);
             IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'anon') THEN

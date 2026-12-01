@@ -6,6 +6,7 @@ const { createClient } = require('redis');
 const crypto = require('crypto');
 const TenantGuard = require('../../kernel/identity/tenant-guard');
 const TenantDb = require('../../kernel/identity/tenant-db');
+const { wrapPoolWithRls } = require('../../kernel/identity/rls-pool');
 const serviceAuth = require('../../kernel/identity/service-auth');
 const requestLogger = require('../../kernel/identity/request-logger');
 
@@ -22,8 +23,8 @@ applyExpressSecurityHeaders(app);
 app.use(cors(buildCorsOptions()));
 app.use(express.json({ limit: '512kb' }));
 
-// Postgres Connection Pool tuned for Supavisor :6543 budget (ADR-10)
-const pool = new Pool({
+// Postgres Connection Pool tuned for Supavisor :6543 budget (ADR-10) + AsyncLocalStorage FORCE RLS
+const pool = wrapPoolWithRls(new Pool({
   connectionString: process.env.DATABASE_URL,
   max: parseInt(process.env.DB_POOL_MAX || '4', 10),
   idleTimeoutMillis: 30000,
@@ -31,7 +32,7 @@ const pool = new Pool({
   ssl: (!process.env.DATABASE_URL || process.env.DATABASE_URL.includes('localhost') || process.env.DATABASE_URL.includes('127.0.0.1') || process.env.DATABASE_URL.includes('@postgres:') || process.env.DATABASE_URL.includes('@pgbouncer:'))
     ? false
     : { rejectUnauthorized: false }
-});
+}));
 
 // Redis client setup
 const redisClient = createClient({
@@ -122,10 +123,7 @@ app.post('/api/tenant/keys/verify', internalGuard, async (req, res) => {
   try {
     const keyHash = hashApiKey(apiKey);
     const result = await pool.query(
-      `SELECT t.company_id, t.environment, c.name as company_name, c.plan
-       FROM tenant_api_keys t
-       JOIN companies c ON t.company_id = c.id
-       WHERE t.key_hash = $1 AND t.status = 'active'`,
+      'SELECT company_id, environment, status, plan FROM public.gateway_verify_api_key_hash($1)',
       [keyHash]
     );
 
@@ -137,7 +135,7 @@ app.post('/api/tenant/keys/verify', internalGuard, async (req, res) => {
     res.json({
       valid: true,
       companyId: row.company_id,
-      companyName: row.company_name,
+      companyName: 'Markova Workspace',
       plan: row.plan,
       environment: row.environment || (apiKey.startsWith('mk_live_') ? 'live' : 'test'),
     });
@@ -1371,37 +1369,52 @@ app.post(['/api/tenant/privacy/delete', '/api/privacy/delete'], async (req, res)
       const deleted = { calls_scrubbed: 0, transcripts_deleted: 0, caller_memory_deleted: 0, crm_contacts_deleted: 0 };
 
       if (cleanCallId) {
-        const cRes = await client.query(
-          `UPDATE calls SET transcript = '[ERASED]', recording_url = NULL, summary = '[ERASED]'
-           WHERE id = $1 AND company_id = $2`,
-          [cleanCallId, ctx.tenantId]
-        );
-        deleted.calls_scrubbed += cRes.rowCount || 0;
         const tRes = await client.query(
           `DELETE FROM transcripts WHERE call_id = $1`,
           [cleanCallId]
         ).catch(() => ({ rowCount: 0 }));
         deleted.transcripts_deleted += tRes.rowCount || 0;
+
+        const cRes = await client.query(
+          `UPDATE calls SET recording_url = NULL, caller_number = '[ERASED]'
+           WHERE id = $1 AND company_id = $2`,
+          [cleanCallId, ctx.tenantId]
+        );
+        deleted.calls_scrubbed += cRes.rowCount || 0;
       }
 
       if (cleanPhone) {
+        const tRes = await client.query(
+          `DELETE FROM transcripts WHERE call_id IN (SELECT id FROM calls WHERE caller_number = $1 AND company_id = $2)`,
+          [cleanPhone, ctx.tenantId]
+        ).catch(() => ({ rowCount: 0 }));
+        deleted.transcripts_deleted += tRes.rowCount || 0;
+
         const cRes = await client.query(
-          `UPDATE calls SET transcript = '[ERASED]', recording_url = NULL, summary = '[ERASED]', caller_number = '[ERASED]'
+          `UPDATE calls SET recording_url = NULL, caller_number = '[ERASED]'
            WHERE caller_number = $1 AND company_id = $2`,
           [cleanPhone, ctx.tenantId]
         );
         deleted.calls_scrubbed += cRes.rowCount || 0;
 
+        await client.query('SAVEPOINT sp_caller_mem');
         const mRes = await client.query(
           `DELETE FROM caller_memory WHERE caller_phone = $1 AND company_id = $2`,
           [cleanPhone, ctx.tenantId]
-        ).catch(() => ({ rowCount: 0 }));
+        ).catch(async () => {
+          await client.query('ROLLBACK TO SAVEPOINT sp_caller_mem');
+          return { rowCount: 0 };
+        });
         deleted.caller_memory_deleted += mRes.rowCount || 0;
 
+        await client.query('SAVEPOINT sp_crm_contact');
         const crmRes = await client.query(
           `DELETE FROM crm_contacts WHERE phone = $1 AND company_id = $2`,
           [cleanPhone, ctx.tenantId]
-        ).catch(() => ({ rowCount: 0 }));
+        ).catch(async () => {
+          await client.query('ROLLBACK TO SAVEPOINT sp_crm_contact');
+          return { rowCount: 0 };
+        });
         deleted.crm_contacts_deleted += crmRes.rowCount || 0;
       }
 
@@ -1410,10 +1423,14 @@ app.post(['/api/tenant/privacy/delete', '/api/privacy/delete'], async (req, res)
         .createHash('sha256')
         .update(`${ctx.tenantId}:${cleanPhone || ''}:${cleanCallId || ''}`)
         .digest('hex');
+      const auditUid =
+        ctx.userId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(ctx.userId))
+          ? ctx.userId
+          : null;
       await client.query(
         `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id, new_value)
          VALUES ($1, $2, 'PRIVACY_ERASURE', 'data_subject', NULL, $3)`,
-        [ctx.tenantId, ctx.userId || null, JSON.stringify({ subject_hash: subjectHash, reason, summary: deleted })]
+        [ctx.tenantId, auditUid, JSON.stringify({ subject_hash: subjectHash, reason, summary: deleted })]
       );
 
       return deleted;

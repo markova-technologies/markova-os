@@ -4,6 +4,32 @@ This document serves as a persistent memory of my past mistakes, bugs, and perfo
 
 ## Log Entries
 
+### [2026-12-01] Stage 1 Live Isolated Docker `Profile B` (`FORCE RLS` + `PgBouncer`), Dependency CVE Zeroing & Live Supabase Remediation
+- **Error/Problem:**
+  1. **Node & Python Dependency CVEs (`npm audit` & `pip-audit`):** `3` Critical and `27` High npm vulnerabilities (`cross-spawn`, `proxy-addr`, `tar`, `axios`, `body-parser`, `multer`, `glob`, `picomatch`, `vite`, `ws`, `xlsx`, etc.) and `39` Python CVEs in `services/orchestrator/requirements.txt` (`cryptography`, `pyjwt`, `requests`, `python-dotenv`, `aiosmtplib`). Also missing explicit `"axios"` in `services/auth-service/package.json` and `"redis"` in `services/agent-builder/package.json`.
+  2. **Live Supabase Advisories & Broken `audit_logs` Trigger (`xrawhqzcptvzyobgoxqw` & `015_insa_compliance.sql`):**
+     - `30` `rls_disabled_in_public` ERRORs, `6` `function_search_path_mutable` WARNs, and `2` `*_security_definer_function_executable` WARNs on `public.handle_new_user()`.
+     - Legacy trigger function `public.fn_audit_log_chain_hash()` referenced non-existent columns `NEW.call_id`, `NEW.event_type`, and `NEW.metadata` (instead of `NEW.entity_id`, `NEW.action`, `NEW.new_value`), causing `ERROR 42703: record "new" has no field "call_id"` on `INSERT INTO audit_logs`.
+  3. **Cold Migration `000`–`027` & `PgBouncer` Edge Cases:**
+     - `024_unified_hybrid_identity.sql`: referenced legacy `sessions.refresh_token` column not present in cold `000`–`023` schema.
+     - `025_activate_force_rls.sql`: `agent_plans.company_id` is typed `TEXT` rather than `UUID` (`operator does not exist: text = uuid`); `invitations.expires_at` is `TIMESTAMP` vs `TIMESTAMPTZ` in `LANGUAGE sql` return signature; `knowledge_documents` and `transcripts` join through parent tables (`knowledge_sources`, `calls`); `audit_logs` needed `WITH CHECK (company_id IS NULL OR ...)` for platform-admin events.
+     - `asyncpg.create_pool()` rejected `?pgbouncer=true` query parameter (`unexpected keyword argument 'pgbouncer'`), and `edoburu/pgbouncer` defaulted `listen_port` to `5432` unless `LISTEN_PORT: "6432"` was explicitly set.
+  4. **PostgreSQL 12+ Planner Dead-CTE Elimination & Runtime `FORCE RLS` Context Binding:**
+     - In `kernel/identity/tenant-db.js`, `WITH _markova_rls_ctx AS (SELECT set_config('app.current_tenant', $N, true)) INSERT INTO ...` had an unreferenced non-modifying CTE that PostgreSQL's planner eliminated before evaluating `ExecWithCheckOptions` (`WITH CHECK` RLS policy), causing `500` on `INSERT INTO tools`.
+     - Legacy direct `pool.query(...)` calls across Express services and `db_pool.fetch*` calls in `orchestrator/main.py`, plus pre-tenant auth routes (`login`, `register`, `refresh`, `logout`, `accept-invite`, `admin/impersonate`), needed automatic `AsyncLocalStorage` / `ContextVar` transaction-local `app.current_tenant` binding and narrow `SECURITY DEFINER` bootstrap RPCs under `markova_app` (`NOBYPASSRLS`).
+  5. **Logic & Security Fixes Uncovered by Live `SEC-TC-01..31` Testing:**
+     - `services/tool-engine/server.js`: `planAllowsExecution(plan)` omitted `'enterprise'` tier; `executeToolHandler` needed defense-in-depth `agent_tools` RBAC (`403 TOOL_RBAC_DENIED`) and immediate `422` rejection (without background retry queueing) on `SSRF_BLOCKED` / `SSRF_REDIRECT_BLOCKED`.
+     - `services/orchestrator/main.py`: `get_agent_by_phone()` still had a non-prod fallback `SELECT ... FROM phone_numbers ... LIMIT 1` (`SEC-TC-10` cross-tenant DID fallback risk) and needed `telephony_resolve_inbound_did` + `tenant_connection` under `FORCE RLS`.
+     - `services/tenant-service/server.js`: `POST /api/tenant/privacy/delete` called `tenantDb.transaction(...)` (missing alias on `TenantDb`, which only defined `withTenant`).
+- **How it Happened:**
+  - Legacy migrations (`000`–`023`) evolved organically with mixed column types (`TEXT` vs `UUID`), stale trigger column names (`015`), and superuser assumptions (`postgres`) that masked missing `app.current_tenant` bindings and dead-CTE planner optimizations until executed cold against `markova_app` (`NOBYPASSRLS`) + `FORCE RLS` + `PgBouncer` `:6432` transaction pooling.
+- **Lesson Learned & Remediations Applied:**
+  1. Zeroed High/Critical CVEs (`npm audit --audit-level=high` exit `0` and `pip-audit` exit `0`).
+  2. Applied zero-downtime PostgREST lockdown, `search_path` pinning, and `fn_audit_log_chain_hash()` fix on live Supabase (`xrawhqzcptvzyobgoxqw`) -> `get_advisors(type="security")` verified **`0` `ERROR`s** and **`0` function/RPC `WARN`s**.
+  3. Replaced unreferenced CTE `set_config` in `TenantDb.query` with explicit `withTenant` (`BEGIN` -> `SELECT set_config('app.current_tenant', $1, true)` -> query -> `COMMIT`), added `TenantDb.transaction` alias, and implemented `kernel/identity/rls-pool.js` (`AsyncLocalStorage`) and `services/orchestrator/tenant_db.py` (`RlsAsyncpgPool` + `ContextVar`).
+  4. Hardened `auth.middleware.ts` default-deny `/v1/*` allowlist for all roles, `tool-engine` (`enterprise` plan + `agent_tools` RBAC + zero-retry SSRF `302` redirect block), and `orchestrator` `get_agent_by_phone()` (zero cross-tenant fallback).
+  5. Verified **12/12 live `Profile B` security & integration gates (`SEC-TC-01..31`) passing (`exit 0`)** alongside standalone Node & Python `P0` security suites.
+
 ### [2026-11-19] Comprehensive Resolution of 8 Security Vulnerabilities & UI Permission Defect (Milestone 1 Clean Sign-Off)
 - **Error/Problem:**
   - 8 security vulnerabilities (SEC-VULN-01 through SEC-VULN-08) and 1 UI redirection defect were identified across Markova AI Call Center services:

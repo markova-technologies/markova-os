@@ -3,7 +3,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf 
 RUN groupadd -g 10001 markova && useradd -u 10001 -g markova -m -s /usr/sbin/nologin markova
 WORKDIR /app
 COPY services/knowledge-service/requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --retries 10 --timeout 120 -r requirements.txt
 COPY services/knowledge-service/ ./
 RUN chown -R 10001:10001 /app
 USER 10001
