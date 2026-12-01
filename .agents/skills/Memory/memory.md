@@ -8157,3 +8157,34 @@ I created the complete handoff brief and copy-paste audit prompt in **[PRE_CERTI
 
 *(Optional immediate emergency action on live Supabase: if you'd like, we can commit & push `feat/markova-os-v1-hardening` now, or take a backup first and lock down those 30 live `rls_disabled_in_public` PostgREST grants immediately.)*
 ---
+
+
+### Turn 93
+#### 👤 User Prompt:
+Yea okay go ahead and commit and push it to the branch. And finally with specifiying the work for carbon or argon or orchestrator (with a specific model)(i would love a suggestion)
+
+#### 🤖 Agent Response:
+### 1. Git Commit & Push Status (`feat/markova-os-v1-hardening`)
+- **Committed cleanly on new branch `feat/markova-os-v1-hardening`:**
+  - **Commit:** `8e71a9e` — `feat(security): implement Markova OS V1 hardening, FreeSWITCH Option A WSS, RLS migrations 024-027, Option 3 testbed & INSA compliance parity`
+  - **Scope:** `127 files changed, 9,907 insertions(+), 9,112 deletions(-)` (verified **0** `.env*`/`*.pem`/`*.key`/`*.db` files added; `system.db` cleanly removed from git tracking; `ai call center/` playground untouched; `main` untouched at `b92ccfe`).
+- **Push blocked by local shell DNS:** `git push -u origin feat/markova-os-v1-hardening` returned `fatal: unable to access 'https://github.com/markova-technologies/markova-os.git/': Could not resolve host: github.com`.
+  - Once your terminal's DNS resolves `github.com`, run:
+    ```powershell
+    git push -u origin feat/markova-os-v1-hardening
+    ```
+
+---
+
+### 2. Recommended Work Split & Exact Model Selection (Carbon vs. Argon vs. Orchestrator)
+
+Do **not** throw one expensive model at everything—match the model to each stage for maximum security quality per credit:
+
+| Stage | Recommended Model & Mode | Exact Work Assigned | Why This Specific Model |
+| :--- | :--- | :--- | :--- |
+| **Stage 1 — Staging Deploy, Live RLS & Automated VAPT Execution** | **Gemini 4 Carbon (High)** + **`/goal`** *(single agent or light `/teamwork` with Neon workers)* | 1. Push `feat/markova-os-v1-hardening` and verify `.github/workflows/security.yml` (`npm audit --audit-level=high`, `pip-audit`, Docker canary).<br>2. Boot `docker compose -p markova-sec -f docker-compose.security-test.yml --profile full up -d --build` on `D:\DockerWSL` (or isolated Staging Render + Staging Supabase).<br>3. Apply migrations `024`–`027` over direct `:5432` (`python scripts/migrate.py`) and switch runtime `DATABASE_URL` to `markova_app` (`NOBYPASSRLS`).<br>4. Run `SEC-TC-01..31` end-to-end against PgBouncer `:6432` and run Strix `1.7.0` combined white-box + black-box scan (`strix-blackbox-tenant-b.md`), fixing any live integration edge case.<br>5. Re-run `supabase_mcp` `get_advisors(type="security")` to verify `0` `rls_disabled_in_public` ERRORs and `0` `SECURITY DEFINER` RPC leaks. | **Carbon** excels at multi-service debugging, live Postgres/PgBouncer RLS troubleshooting, and iterative Strix finding remediation without burning top-tier Argon budget on container/config retries. |
+| **Stage 2 — Final Pre-INSA Mock Certification Red-Team Audit** | **Gemini 4 Argon** + **`/boost`** *(single deeply focused adversarial auditor)* | Paste the exact prompt in [PRE_CERTIFICATION_REDTEAM_BRIEF.md](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/docs/insa/PRE_CERTIFICATION_REDTEAM_BRIEF.md) against the **live running** hardened target:<br>1. Hunt subtle auth/JWT/RLS/crypto/SSRF/prompt-injection/barge-in bypasses that automated Strix scans miss.<br>2. Verify live HTTP headers (`HSTS`, `CSP`, `X-Frame-Options`, `Permissions-Policy`), strict CORS, brute-force `429` lockout, `POST /v1/privacy/delete`, and TLS 1.3 cipher grade.<br>3. Cross-verify all 6 files in `docs/insa/` line-by-line against live evidence.<br>4. Emit `artifacts/INSA_PRE_CERTIFICATION_READINESS_REPORT.md` with an unambiguous **GO / NO-GO** verdict for INSA submission. | **Argon** is highest-ROI for adversarial red-teaming and regulatory sign-off once the stack is already live and clean—catching nuanced logic flaws before INSA auditors see your system. |
+| **Stage 3 — Parallel Load & Chaos Suite (`Profile D`)** *(Optional before Prod)* | **Orchestrator (`/teamwork`)** with **Gemini 4 Carbon** coordinator + **Gemini 4 Neon** workers | Run the 9 Staging load/soak/jitter/chaos scenarios (`implementationplan.md` Section `5.5`) and collect all 19 telemetry metrics in parallel (one worker on `k6` HTTP/auth bursts, one on `16 kHz` `WSS` barge-in jitter, one on `pgvector` HNSW `100k`-chunk queries). | Parallel multi-agent orchestration shines when independent telemetry harnesses run simultaneously; **Neon** workers keep cost low while **Carbon** synthesizes the capacity report. |
+
+**Bottom line:** Start Stage 1 next with **Gemini 4 Carbon (High)** + `/goal` once `github.com` / Docker Hub DNS is online, then finish Stage 2 with **Gemini 4 Argon** + `/boost` using [PRE_CERTIFICATION_REDTEAM_BRIEF.md](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/docs/insa/PRE_CERTIFICATION_REDTEAM_BRIEF.md) right before submitting to INSA.
+---
