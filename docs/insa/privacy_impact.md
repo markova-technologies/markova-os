@@ -8,7 +8,7 @@
 ## 1. Personal Data Processed
 Markova OS processes the following categories of personal data strictly on behalf of each tenant (Data Controller), isolated per `company_id` via PostgreSQL `FORCE ROW LEVEL SECURITY`:
 
-- **Voice Audio & Transcripts:** Inbound/outbound Amharic and English call transcripts (`calls.transcript`, `transcripts`) and optional call recording URLs (`calls.recording_url`, disabled unless explicitly enabled by tenant phone settings).
+- **Voice Audio & Transcripts:** Inbound/outbound Amharic and English call transcripts (`public.transcripts` linked via `call_id -> public.calls.id`) and optional call recording URLs (`calls.recording_url`, disabled unless explicitly enabled by tenant phone settings).
 - **Caller Metadata & CRM:** Caller phone numbers (`calls.caller_number`, `caller_memory`, `crm_contacts`), call timestamps, duration, and status.
 - **Tenant User Accounts:** Name, work email, bcrypt-12 password hash, workspace role (`users`, `user_companies`).
 
@@ -24,7 +24,7 @@ Markova OS processes the following categories of personal data strictly on behal
 Authorized tenant `owner` or `admin` users can execute an immediate, tenant-isolated Right to Erasure request via:
 
 - **Endpoints:** `POST /v1/privacy/delete` (and alias `POST /api/privacy/delete`), proxied by `api-gateway` (`settings:write` RBAC) to `tenant-service` (`POST /api/tenant/privacy/delete`).
-- **Scope:** Accepts `caller_phone` and/or `call_id`. Inside a single PostgreSQL RLS-scoped transaction, scrubs `calls.transcript`, `calls.summary`, `calls.recording_url`, and `calls.caller_number` to `[ERASED]`/`NULL`, and hard-deletes matching rows in `transcripts`, `caller_memory`, and `crm_contacts`.
+- **Scope:** Accepts `caller_phone` and/or `call_id`. Inside a single PostgreSQL RLS-scoped transaction, scrubs `calls.recording_url` to `NULL` and `calls.caller_number` to `'[ERASED]'`, and hard-deletes matching rows in `transcripts`, `caller_memory`, and `crm_contacts`.
 - **Audit Evidence:** Persists a tamper-proof `PRIVACY_ERASURE` row in `public.audit_logs` containing only a `SHA-256` hash of the erased subject identifier (never retaining the raw erased phone number in the audit log).
 
 ---

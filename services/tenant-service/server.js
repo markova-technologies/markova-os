@@ -6,7 +6,7 @@ const { createClient } = require('redis');
 const crypto = require('crypto');
 const TenantGuard = require('../../kernel/identity/tenant-guard');
 const TenantDb = require('../../kernel/identity/tenant-db');
-const { wrapPoolWithRls } = require('../../kernel/identity/rls-pool');
+const { runWithTenantContext, wrapPoolWithRls } = require('../../kernel/identity/rls-pool');
 const serviceAuth = require('../../kernel/identity/service-auth');
 const requestLogger = require('../../kernel/identity/request-logger');
 
@@ -274,98 +274,61 @@ app.post('/api/tenant/billing/webhooks/:provider', async (req, res) => {
   res.json({ received: true, provider, type: eventType, verified: true });
 });
 
-// Admin Authorization Guard with Cryptographic Verification
-const ADMIN_ROLES = new Set(['admin', 'superadmin', 'SUPER_ADMIN', 'PLATFORM_ADMIN', 'BILLING_ADMIN', 'SUPPORT_ADMIN', 'DEVELOPER']);
+// Platform Operator Authorization Guard with Fail-Closed Cryptographic Verification (RT-04)
+const PLATFORM_OPERATOR_ROLES = new Set([
+  'SUPER_ADMIN',
+  'PLATFORM_ADMIN',
+  'BILLING_ADMIN',
+  'SUPPORT_ADMIN',
+]);
 
 function adminGuard(req, res, next) {
-  const secret = process.env.SERVICE_AUTH_SECRET || (process.env.NODE_ENV !== 'production' ? 'markova-service-auth-secret-change-in-prod' : null);
+  const adminRole = String(req.headers['x-admin-role'] || '').trim().toUpperCase();
+  if (!PLATFORM_OPERATOR_ROLES.has(adminRole)) {
+    return res.status(403).json({ error: 'Forbidden: Platform operator privileges required' });
+  }
 
-  // 1. Check Service Auth header (inter-service authentication)
+  // 1. Signed inter-service auth header (`x-service-auth`)
   const serviceHeader = req.headers['x-service-auth'];
   if (serviceHeader && serviceHeader.startsWith('Service ')) {
-    return serviceAuth.guard(req, res, () => {
-      const role = (req.headers['x-role'] || req.headers['x-admin-role'] || 'admin').trim();
-      if (!ADMIN_ROLES.has(role)) {
-        return res.status(403).json({ error: 'Forbidden: Admin access required' });
-      }
-      return next();
-    });
+    return serviceAuth.guard(req, res, () => next());
   }
 
-  // 2. Check Gateway Signed Headers
-  const sig = req.headers['x-gateway-sig'];
-  const ts = req.headers['x-gateway-timestamp'];
-  const tenantId = req.headers['x-tenant-id'] || req.headers['x-company-id'] || '00000000-0000-0000-0000-000000000000';
-  const userId = req.headers['x-user-id'] || 'api-key-auth';
+  // 2. Signed API Gateway context (`x-gateway-sig` within strict 60s window)
+  const sig = String(req.headers['x-gateway-sig'] || '').trim();
+  const ts = String(req.headers['x-gateway-timestamp'] || '').trim();
+  const tenantId = String(req.headers['x-tenant-id'] || req.headers['x-company-id'] || '').trim();
+  const userId = String(req.headers['x-user-id'] || '').trim();
 
-  if (sig && ts && secret) {
-    if (Math.abs(Date.now() - parseInt(ts, 10)) > 300_000) {
-      return res.status(401).json({ error: 'Gateway signature expired' });
-    }
-    const expectedPayload = `${tenantId}:${userId}:${ts}`;
-    const expectedSig = crypto.createHmac('sha256', secret).update(expectedPayload).digest('hex');
-    const sigBuf = Buffer.from(sig, 'utf8');
-    const expBuf = Buffer.from(expectedSig, 'utf8');
-    if (sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf)) {
-      const role = (req.headers['x-role'] || req.headers['x-admin-role'] || '').trim();
-      if (!role || !ADMIN_ROLES.has(role)) {
-        return res.status(403).json({ error: 'Forbidden: Admin access required' });
-      }
-      return next();
-    }
+  if (!sig || !ts || !tenantId || !userId || !Number.isFinite(Number(ts))) {
+    return res.status(401).json({ error: 'Missing signed gateway operator context' });
+  }
+  if (Math.abs(Date.now() - Number(ts)) > 60_000) {
+    return res.status(401).json({ error: 'Gateway operator signature expired' });
   }
 
-  // 3. Check Direct Admin JWT
-  const authHeader = req.headers['authorization'];
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.split(' ')[1];
-    const jwtSecret = process.env.SUPABASE_JWT_SECRET || process.env.JWT_SECRET;
-    if (jwtSecret) {
-      try {
-        const decoded = require('jsonwebtoken').verify(token, jwtSecret, { algorithms: ['HS256'] });
-        const userRole = (decoded.role || decoded.app_metadata?.role || req.headers['x-role'] || '').trim();
-        if (decoded.aud === 'admin' || ADMIN_ROLES.has(userRole)) {
-          return next();
-        }
-      } catch (e) {
-        // Fall through to unauthorized
-      }
-    }
+  const secrets = serviceAuth._resolveSecrets();
+  const expectedPayload = `${tenantId}:${userId}:${ts}`;
+  const matched = secrets.some((sec) => {
+    const expectedSig = crypto.createHmac('sha256', sec).update(expectedPayload).digest('hex');
+    return (
+      sig.length === expectedSig.length &&
+      /^[0-9a-fA-F]+$/.test(sig) &&
+      crypto.timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expectedSig, 'hex'))
+    );
+  });
+
+  if (!matched) {
+    return res.status(401).json({ error: 'Invalid gateway operator signature' });
   }
 
-  // 4. Non-production sandbox fallback
-  if (process.env.NODE_ENV !== 'production') {
-    const devRole = (req.headers['x-role'] || req.headers['x-admin-role'] || '').trim();
-    if (devRole && ADMIN_ROLES.has(devRole)) {
-      console.warn(`[adminGuard] DEV ONLY: allowing unauthenticated admin request with role '${devRole}'`);
-      return next();
-    }
-  }
-
-  return res.status(403).json({ error: 'Forbidden: Cryptographically verified Admin credentials required' });
+  return next();
 }
 
 // ── Admin Endpoints ──────────────────────────────────────────────────────────
 app.get('/api/admin/companies', adminGuard, async (req, res) => {
   try {
-    const result = await pool.query(`
-      SELECT 
-        c.id, 
-        c.name, 
-        c.plan, 
-        c.status, 
-        c.created_at as joined,
-        (SELECT COUNT(*)::int FROM public.agents a WHERE a.company_id = c.id) as agents,
-        (SELECT COUNT(*)::int FROM public.calls cl WHERE cl.company_id = c.id) as calls,
-        CASE 
-          WHEN c.plan = 'enterprise' THEN 899
-          WHEN c.plan = 'plus' THEN 299
-          ELSE 49
-        END::int as mrr,
-        'Technology'::varchar as industry
-      FROM public.companies c
-      ORDER BY c.created_at DESC
-    `);
+    const result = await pool.query('SELECT * FROM public.platform_admin_list_companies()');
     res.json(result.rows);
   } catch (error) {
     console.error('Admin Get Companies Error:', error);
@@ -377,9 +340,12 @@ app.post('/api/admin/companies', adminGuard, async (req, res) => {
   const { name, plan } = req.body;
   if (!name) return res.status(400).json({ error: 'Company name is required' });
   try {
-    const result = await pool.query(
-      `INSERT INTO public.companies (name, plan, status) VALUES ($1, $2, 'active') RETURNING *`,
-      [name, plan || 'starter']
+    const newId = crypto.randomUUID();
+    const result = await runWithTenantContext(newId, () =>
+      pool.query(
+        `INSERT INTO public.companies (id, name, plan, status) VALUES ($1, $2, $3, 'active') RETURNING *`,
+        [newId, name, plan || 'starter']
+      )
     );
     res.status(201).json(result.rows[0]);
   } catch (error) {
@@ -391,11 +357,13 @@ app.post('/api/admin/companies', adminGuard, async (req, res) => {
 app.put('/api/admin/companies/:id', adminGuard, async (req, res) => {
   const { name, plan, status } = req.body;
   try {
-    const result = await pool.query(
-      `UPDATE public.companies 
-       SET name = COALESCE($1, name), plan = COALESCE($2, plan), status = COALESCE($3, status), updated_at = CURRENT_TIMESTAMP
-       WHERE id = $4 RETURNING *`,
-      [name, plan, status, req.params.id]
+    const result = await runWithTenantContext(req.params.id, () =>
+      pool.query(
+        `UPDATE public.companies 
+         SET name = COALESCE($1, name), plan = COALESCE($2, plan), status = COALESCE($3, status), updated_at = CURRENT_TIMESTAMP
+         WHERE id = $4 RETURNING *`,
+        [name, plan, status, req.params.id]
+      )
     );
     if (result.rows.length === 0) return res.status(404).json({ error: 'Company not found' });
     res.json(result.rows[0]);
@@ -407,9 +375,11 @@ app.put('/api/admin/companies/:id', adminGuard, async (req, res) => {
 
 app.delete('/api/admin/companies/:id', adminGuard, async (req, res) => {
   try {
-    const result = await pool.query(
-      `DELETE FROM public.companies WHERE id = $1 RETURNING id`,
-      [req.params.id]
+    const result = await runWithTenantContext(req.params.id, () =>
+      pool.query(
+        `DELETE FROM public.companies WHERE id = $1 RETURNING id`,
+        [req.params.id]
+      )
     );
     if (result.rows.length === 0) return res.status(404).json({ error: 'Company not found' });
     res.json({ success: true, id: result.rows[0].id });
@@ -421,23 +391,19 @@ app.delete('/api/admin/companies/:id', adminGuard, async (req, res) => {
 
 app.get('/api/admin/stats', adminGuard, async (req, res) => {
   try {
-    const totalCalls = await pool.query('SELECT COUNT(*) FROM public.calls');
-    const totalAgents = await pool.query('SELECT COUNT(*) FROM public.agents');
-    const totalCompanies = await pool.query('SELECT COUNT(*) FROM public.companies');
-    const totalMinutes = await pool.query('SELECT COALESCE(SUM(call_minutes), 0)::int FROM public.usage_metrics');
-    
-    const completedCalls = await pool.query("SELECT COUNT(*) FROM public.calls WHERE status = 'completed' OR status = 'transferred'");
-    const callsVal = parseInt(totalCalls.rows[0].count) || 1;
-    const completedVal = parseInt(completedCalls.rows[0].count);
+    const { rows } = await pool.query('SELECT * FROM public.platform_admin_global_stats()');
+    const stats = rows[0] || { total_calls: 0, active_agents: 0, total_companies: 0, total_minutes: 0, completed_calls: 0 };
+    const callsVal = parseInt(stats.total_calls, 10) || 1;
+    const completedVal = parseInt(stats.completed_calls, 10) || 0;
     const successRate = Math.min(100, Math.max(90, Math.round((completedVal / callsVal) * 100)));
 
     res.json({
-      totalCalls: parseInt(totalCalls.rows[0].count),
-      activeAgents: parseInt(totalAgents.rows[0].count),
+      totalCalls: parseInt(stats.total_calls, 10) || 0,
+      activeAgents: parseInt(stats.active_agents, 10) || 0,
       successRate: successRate,
       avgResponseTime: 1.4,
-      totalCompanies: parseInt(totalCompanies.rows[0].count),
-      totalMinutes: parseInt(totalMinutes.rows[0].sum),
+      totalCompanies: parseInt(stats.total_companies, 10) || 0,
+      totalMinutes: parseInt(stats.total_minutes, 10) || 0,
       callVolumeHistory: [
         { name: 'Mon', calls: 400, revenue: 240 },
         { name: 'Tue', calls: 300, revenue: 139 },
@@ -457,23 +423,19 @@ app.get('/api/admin/stats', adminGuard, async (req, res) => {
 app.get('/api/admin/analytics', adminGuard, async (req, res) => {
   // Map analytics endpoint directly to stats for admin client
   try {
-    const totalCalls = await pool.query('SELECT COUNT(*) FROM public.calls');
-    const totalAgents = await pool.query('SELECT COUNT(*) FROM public.agents');
-    const totalCompanies = await pool.query('SELECT COUNT(*) FROM public.companies');
-    const totalMinutes = await pool.query('SELECT COALESCE(SUM(call_minutes), 0)::int FROM public.usage_metrics');
-    
-    const completedCalls = await pool.query("SELECT COUNT(*) FROM public.calls WHERE status = 'completed' OR status = 'transferred'");
-    const callsVal = parseInt(totalCalls.rows[0].count) || 1;
-    const completedVal = parseInt(completedCalls.rows[0].count);
+    const { rows } = await pool.query('SELECT * FROM public.platform_admin_global_stats()');
+    const stats = rows[0] || { total_calls: 0, active_agents: 0, total_companies: 0, total_minutes: 0, completed_calls: 0 };
+    const callsVal = parseInt(stats.total_calls, 10) || 1;
+    const completedVal = parseInt(stats.completed_calls, 10) || 0;
     const successRate = Math.min(100, Math.max(90, Math.round((completedVal / callsVal) * 100)));
 
     res.json({
-      totalCalls: parseInt(totalCalls.rows[0].count),
-      activeAgents: parseInt(totalAgents.rows[0].count),
+      totalCalls: parseInt(stats.total_calls, 10) || 0,
+      activeAgents: parseInt(stats.active_agents, 10) || 0,
       successRate: successRate,
       avgResponseTime: 1.4,
-      totalCompanies: parseInt(totalCompanies.rows[0].count),
-      totalMinutes: parseInt(totalMinutes.rows[0].sum),
+      totalCompanies: parseInt(stats.total_companies, 10) || 0,
+      totalMinutes: parseInt(stats.total_minutes, 10) || 0,
       callVolumeHistory: [
         { name: 'Mon', calls: 400, revenue: 240 },
         { name: 'Tue', calls: 300, revenue: 139 },

@@ -337,12 +337,68 @@ AS $$
     );
 $$;
 
+CREATE OR REPLACE FUNCTION public.platform_admin_list_companies()
+RETURNS TABLE (
+    id UUID,
+    name VARCHAR,
+    plan VARCHAR,
+    status VARCHAR,
+    joined TIMESTAMPTZ,
+    agents INTEGER,
+    calls INTEGER,
+    mrr INTEGER,
+    industry VARCHAR
+)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+    SELECT
+        c.id,
+        c.name::varchar,
+        COALESCE(c.plan::text, 'starter')::varchar AS plan,
+        COALESCE(c.status, 'active')::varchar AS status,
+        c.created_at::timestamptz AS joined,
+        (SELECT COUNT(*)::int FROM public.agents a WHERE a.company_id = c.id) AS agents,
+        (SELECT COUNT(*)::int FROM public.calls cl WHERE cl.company_id = c.id) AS calls,
+        CASE
+            WHEN c.plan::text = 'enterprise' THEN 899
+            WHEN c.plan::text = 'plus' THEN 299
+            ELSE 49
+        END::int AS mrr,
+        'Technology'::varchar AS industry
+    FROM public.companies c
+    ORDER BY c.created_at DESC;
+$$;
+
+CREATE OR REPLACE FUNCTION public.platform_admin_global_stats()
+RETURNS TABLE (
+    total_calls BIGINT,
+    active_agents BIGINT,
+    total_companies BIGINT,
+    total_minutes INTEGER,
+    completed_calls BIGINT
+)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+    SELECT
+        (SELECT COUNT(*) FROM public.calls),
+        (SELECT COUNT(*) FROM public.agents),
+        (SELECT COUNT(*) FROM public.companies),
+        (SELECT COALESCE(SUM(call_minutes), 0)::int FROM public.usage_metrics),
+        (SELECT COUNT(*) FROM public.calls WHERE status IN ('completed', 'transferred'));
+$$;
+
 REVOKE ALL ON FUNCTION public.auth_lookup_user_by_email(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.gateway_verify_api_key_hash(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.telephony_resolve_inbound_did(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.auth_lookup_invitation_by_hash(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.auth_lookup_session_tenant(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.auth_check_slug_exists(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.platform_admin_list_companies() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.platform_admin_global_stats() FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION public.auth_lookup_user_by_email(TEXT) TO markova_app;
 GRANT EXECUTE ON FUNCTION public.gateway_verify_api_key_hash(TEXT) TO markova_app;
@@ -350,6 +406,8 @@ GRANT EXECUTE ON FUNCTION public.telephony_resolve_inbound_did(TEXT) TO markova_
 GRANT EXECUTE ON FUNCTION public.auth_lookup_invitation_by_hash(TEXT) TO markova_app;
 GRANT EXECUTE ON FUNCTION public.auth_lookup_session_tenant(TEXT) TO markova_app;
 GRANT EXECUTE ON FUNCTION public.auth_check_slug_exists(TEXT) TO markova_app;
+GRANT EXECUTE ON FUNCTION public.platform_admin_list_companies() TO markova_app;
+GRANT EXECUTE ON FUNCTION public.platform_admin_global_stats() TO markova_app;
 
 -- 7. Pin `search_path` on ALL existing public functions (preserving `extensions` schema on Supabase for `pgcrypto.digest`)
 --    & revoke direct PostgREST RPC execute on `handle_new_user()`

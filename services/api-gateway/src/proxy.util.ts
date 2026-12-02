@@ -97,25 +97,27 @@ export function proxyTo(
       return proxyReqOpts;
     },
     proxyErrorHandler: (err, proxyRes, _next) => {
+      console.error(`[proxyErrorHandler] Upstream failure (${targetUrl}):`, err?.message || err);
       if (proxyRes && !proxyRes.headersSent) {
         proxyRes.status(502).json({
           statusCode: 502,
           error: 'Bad Gateway',
-          message: `Upstream service at ${targetUrl} is unreachable or unavailable.`,
-          details: err?.message || String(err),
+          message: 'Upstream service temporarily unavailable.',
         });
       }
     },
   });
 
   return middleware(req, res, (err?: any) => {
-    if (err && !res.headersSent) {
-      res.status(502).json({
-        statusCode: 502,
-        error: 'Bad Gateway',
-        message: `Upstream service at ${targetUrl} is unreachable or unavailable.`,
-        details: err?.message || String(err),
-      });
+    if (err) {
+      console.error(`[proxyMiddleware] Upstream failure (${targetUrl}):`, err?.message || err);
+      if (!res.headersSent) {
+        res.status(502).json({
+          statusCode: 502,
+          error: 'Bad Gateway',
+          message: 'Upstream service temporarily unavailable.',
+        });
+      }
     }
   });
 }

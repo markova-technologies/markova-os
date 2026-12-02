@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import os
 import time
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 BANNED_SECRETS = frozenset({
     "markova-service-auth-secret-change-in-prod",
@@ -26,6 +26,87 @@ def get_service_auth_secret() -> str:
             "FATAL [P0-SEC-009]: SERVICE_AUTH_SECRET must be set (>= 32 chars, non-default)."
         )
     return secret
+
+
+def get_service_auth_secrets() -> List[str]:
+    """Return active + optional previous SERVICE_AUTH_SECRET for zero-downtime key rotation."""
+    secrets = [get_service_auth_secret()]
+    prev = (os.getenv("SERVICE_AUTH_SECRET_PREVIOUS") or "").strip()
+    if prev and len(prev) >= 32 and prev not in BANNED_SECRETS and prev not in secrets:
+        secrets.append(prev)
+    return secrets
+
+
+def verify_internal_request(request, expected_company_id: Optional[str] = None, max_skew_ms: int = 60_000) -> bool:
+    """
+    Fail-closed verification of internal API Gateway (`x-gateway-sig` + `x-gateway-timestamp`)
+    or inter-service (`x-service-auth: Service <svc>:<ts>:<hmac>`) HMAC signatures (RT-02 / RT-07).
+    """
+    from fastapi import HTTPException
+
+    secrets = get_service_auth_secrets()
+    now_ms = int(time.time() * 1000)
+
+    # 1. Signed API Gateway context headers
+    gw_sig = (request.headers.get("x-gateway-sig") or "").strip()
+    gw_ts = (request.headers.get("x-gateway-timestamp") or "").strip()
+    if gw_sig or gw_ts:
+        if not gw_sig or not gw_ts:
+            raise HTTPException(status_code=401, detail="Incomplete internal gateway signature headers")
+        try:
+            ts_ms = int(gw_ts)
+        except ValueError as exc:
+            raise HTTPException(status_code=401, detail="Invalid gateway timestamp format") from exc
+        if abs(now_ms - ts_ms) > max_skew_ms:
+            raise HTTPException(status_code=401, detail="Gateway signature expired")
+
+        company_id = (
+            expected_company_id
+            or request.headers.get("x-company-id")
+            or request.headers.get("x-tenant-id")
+            or ""
+        ).strip()
+        user_id = (request.headers.get("x-user-id") or "").strip()
+        expected_payload = f"{company_id}:{user_id}:{gw_ts}"
+
+        matched = any(
+            hmac.compare_digest(
+                hmac.new(sec.encode("utf-8"), expected_payload.encode("utf-8"), hashlib.sha256).hexdigest(),
+                gw_sig,
+            )
+            for sec in secrets
+        )
+        if not matched:
+            raise HTTPException(status_code=403, detail="Invalid internal gateway signature")
+        return True
+
+    # 2. Signed inter-service auth header (`x-service-auth: Service <name>:<ts>:<sig>`)
+    svc_header = (request.headers.get("x-service-auth") or "").strip()
+    if svc_header.startswith("Service "):
+        parts = svc_header[8:].strip().split(":")
+        if len(parts) != 3:
+            raise HTTPException(status_code=401, detail="Malformed service auth header")
+        svc_name, svc_ts, svc_sig = parts
+        try:
+            ts_ms = int(svc_ts)
+        except ValueError as exc:
+            raise HTTPException(status_code=401, detail="Invalid service auth timestamp") from exc
+        if abs(now_ms - ts_ms) > max_skew_ms:
+            raise HTTPException(status_code=401, detail="Service auth signature expired")
+
+        expected_payload = f"{svc_name}:{svc_ts}"
+        matched = any(
+            hmac.compare_digest(
+                hmac.new(sec.encode("utf-8"), expected_payload.encode("utf-8"), hashlib.sha256).hexdigest(),
+                svc_sig,
+            )
+            for sec in secrets
+        )
+        if not matched:
+            raise HTTPException(status_code=403, detail="Invalid inter-service signature")
+        return True
+
+    raise HTTPException(status_code=401, detail="Authentication required (signed gateway or service auth)")
 
 
 def get_telephony_webhook_secret() -> str:

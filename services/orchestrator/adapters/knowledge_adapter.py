@@ -102,7 +102,8 @@ class KnowledgeAdapter(KnowledgePort):
                             """
                             SELECT kc.content, 1 - (kc.embedding <=> $1::vector) AS similarity
                             FROM knowledge_chunks kc
-                            JOIN knowledge_sources ks ON ks.id = kc.source_id
+                            JOIN knowledge_documents kd ON kd.id = kc.document_id
+                            JOIN knowledge_sources ks ON ks.id = kd.source_id
                             JOIN agent_knowledge_sources aks ON aks.source_id = ks.id
                             WHERE kc.company_id = $2 AND aks.agent_id = $3
                             ORDER BY kc.embedding <=> $1::vector

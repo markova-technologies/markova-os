@@ -1848,69 +1848,54 @@ async function sendInviteEmail({ to, inviteUrl, inviterName, companyName, roleNa
   });
 }
 
-// Authentication Middleware
+// Authentication Middleware (RT-05: RS256 multi-kid + aud='markova-tenant' + Valkey MGET revocation/suspension/pver)
 async function authenticateUser(req, res, next) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({ error: 'Unauthorized: Bearer token required' });
   }
 
-  const token = authHeader.split(' ')[1];
+  const token = authHeader.slice(7).trim();
 
-  // 1. Try RS256 with service PUBLIC_KEY
   try {
-    const decoded = jwt.verify(token, PUBLIC_KEY, { algorithms: ['RS256'] });
-    if (decoded.sessionId) {
-      const isRevoked = await redisClient.get(`session_revoked:${decoded.sessionId}`);
-      if (isRevoked) {
-        return res.status(401).json({ error: 'Session has been revoked' });
+    const decoded = verifyMarkovaJwt(token, { audience: 'markova-tenant' });
+    const uid = decoded.sub || decoded.userId;
+    const sid = decoded.sid || decoded.sessionId;
+    const cid = decoded.companyId || decoded.company_id;
+    const tokenPver = typeof decoded.pver === 'number' ? decoded.pver : null;
+
+    if (!uid || !cid) {
+      return res.status(401).json({ error: 'Unauthorized: Incomplete tenant token claims' });
+    }
+
+    if (redisClient.isReady) {
+      const [revNew, revLegacy, suspended, pverStr] = await redisClient.mGet([
+        sid ? `revoked_sid:${sid}` : '__noop_1__',
+        sid ? `session_revoked:${sid}` : '__noop_2__',
+        `user_suspended:${uid}`,
+        `user_pver:${uid}`,
+      ]);
+      if (revNew || revLegacy) {
+        return res.status(401).json({ error: 'Session has been revoked', code: 'SESSION_REVOKED' });
+      }
+      if (suspended) {
+        return res.status(401).json({ error: 'User account has been suspended', code: 'USER_SUSPENDED' });
+      }
+      if (tokenPver !== null && pverStr !== null && Number(pverStr) > tokenPver) {
+        return res.status(401).json({ error: 'Permissions updated. Please refresh your session.', code: 'PERMISSIONS_STALE' });
       }
     }
+
     req.user = {
-      userId: decoded.userId || decoded.sub,
-      companyId: decoded.companyId || decoded.company_id,
+      userId: uid,
+      companyId: cid,
+      sessionId: sid,
       name: decoded.name,
       role: decoded.role || 'viewer',
-      permissions: decoded.permissions || []
+      permissions: Array.isArray(decoded.permissions) ? decoded.permissions : [],
     };
     return runWithTenantContext(req.user.companyId, () => next());
-  } catch (rsErr) {
-    // 2. Try HS256 with SUPABASE_JWT_SECRET
-    if (process.env.SUPABASE_JWT_SECRET) {
-      try {
-        const decoded = jwt.verify(token, process.env.SUPABASE_JWT_SECRET, { algorithms: ['HS256'] });
-        const userId = decoded.sub || decoded.userId;
-        
-        // Lookup user in DB to retrieve company and permissions
-        const userRes = await pool.query(
-          `SELECT u.id, u.company_id, u.name, u.role, u.status,
-                  COALESCE(json_agg(p.action) FILTER (WHERE p.action IS NOT NULL), '[]'::json) as permissions
-           FROM users u
-           LEFT JOIN user_roles ur ON u.id = ur.user_id
-           LEFT JOIN role_permissions rp ON ur.role_id = rp.role_id
-           LEFT JOIN permissions p ON rp.permission_id = p.id
-           WHERE u.id = $1
-           GROUP BY u.id`,
-          [userId]
-        );
-
-        if (userRes.rows.length > 0) {
-          const u = userRes.rows[0];
-          req.user = {
-            userId: u.id,
-            companyId: u.company_id,
-            name: u.name,
-            role: u.role,
-            permissions: u.permissions || []
-          };
-          if ((u.role || '').toLowerCase() === 'owner' || (u.role || '').toLowerCase() === 'superadmin') {
-            if (!req.user.permissions.includes('*')) req.user.permissions.unshift('*');
-          }
-          return next();
-        }
-      } catch (hsErr) {}
-    }
-
+  } catch (_err) {
     return res.status(401).json({ error: 'Invalid or expired authentication token' });
   }
 }

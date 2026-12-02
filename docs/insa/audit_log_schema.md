@@ -11,10 +11,10 @@
 Security-critical mutations are persisted to `public.audit_logs` with tenant scoping (`company_id`), actor (`user_id`), event action (`action`), target (`entity_type`, `entity_id`), structured JSON payload (`new_value`), and UTC timestamp (`created_at`, **ISO-8601**).
 
 Tracked security events include:
-- Authentication & MFA: `COMPANY_REGISTERED`, `AUTH_LOCKOUT`, `PLATFORM_ADMIN_LOGIN`, `PLATFORM_ADMIN_LOCKOUT`, `ADMIN_IMPERSONATE_ISSUED`, `ADMIN_IMPERSONATE_REDEEMED`.
-- Access & Role Changes: `USER_INVITED`, `ROLE_CHANGED`, `USER_DEACTIVATED`, `SESSION_REVOKED`.
-- Tool & AI Governance: `TOOL_UNAUTHORIZED_ATTEMPT`, `TOOL_EXECUTED`, `DATA_RESIDENCY_VIOLATION`.
-- Privacy & Secrets: `PRIVACY_ERASURE` (stores SHA-256 subject hash, never raw erased PII), `SECRET_ROTATED`.
+- Authentication & MFA: `COMPANY_REGISTERED`, `USER_LOGIN`, `AUTH_LOCKOUT`, `PLATFORM_ADMIN_LOGIN`, `PLATFORM_ADMIN_LOCKOUT`, `IMPERSONATE_CODE_ISSUED`, `IMPERSONATE_SESSION_REDEEMED`.
+- Access & Role Changes: `USER_INVITED`, `INVITATION_ACCEPTED`, `ROLE_CHANGED`, `USER_DEACTIVATED`, `SESSION_REVOKED`.
+- Tool & AI Governance: `TOOL_UNAUTHORIZED_ATTEMPT`, `TOOL_RBAC_DENIED`, `TOOL_SSRF_BLOCKED`, `TOOL_EXECUTED`, `TOOL_PROPOSED`, `TOOL_PENDING_APPROVAL`, `DATA_RESIDENCY_VIOLATION`.
+- Privacy & Secrets: `PRIVACY_ERASURE` (stores SHA-256 subject hash, never raw erased PII), `KNOWLEDGE_SOURCE_CREATED`.
 
 ### 1.2 Database-Enforced Immutability (Append-Only)
 - Migration `025_activate_force_rls.sql` explicitly revokes destructive privileges from the runtime application role:

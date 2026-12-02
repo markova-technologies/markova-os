@@ -50,7 +50,8 @@ const ROUTE_PERMISSION_MAP: Array<{ pattern: RegExp; method?: string; permission
   { pattern: /^\/v1\/webhooks(\/.*)?$/, permission: 'integrations:create' },
 
   // Telephony, Calls, Campaigns & Providers
-  { pattern: /^\/v1\/calls\/[^/]+\/barge-in$/, method: 'POST', permission: 'calls:barge' },
+  { pattern: /^\/v1\/calls\/[^/]+\/(barge-in|release-barge-in|transfer)$/, method: 'POST', permission: 'calls:barge' },
+  { pattern: /^\/v1\/calls\/[^/]+\/barge-status$/, method: 'GET', permission: 'calls:read' },
   { pattern: /^\/v1\/calls\/[^/]+\/recordings?$/, method: 'GET', permission: 'calls:download' },
   { pattern: /^\/v1\/calls(\/.*)?$/, method: 'GET', permission: 'calls:read' },
   { pattern: /^\/v1\/calls(\/.*)?$/, permission: 'calls:barge' },
@@ -93,6 +94,30 @@ const ROUTE_PERMISSION_MAP: Array<{ pattern: RegExp; method?: string; permission
   { pattern: /^\/v1\/governance(\/.*)?$/, permission: 'governance:write' },
   { pattern: /^\/(v1|api)\/privacy\/delete$/, method: 'POST', permission: 'settings:write' },
 ];
+
+/**
+ * Normalizes legacy `/api/*` paths to their canonical `/v1/*` equivalents so
+ * `ROUTE_PERMISSION_MAP` enforces identical default-deny RBAC on both prefixes (RT-01).
+ */
+function normalizePathForRbac(rawPath: string): string | null {
+  if (rawPath.startsWith('/v1/')) return rawPath;
+  if (!rawPath.startsWith('/api/')) return rawPath;
+
+  // Internal-only endpoint: NEVER callable externally via api-gateway
+  if (/^\/api\/tenant\/keys\/verify(\/.*)?$/i.test(rawPath)) {
+    return null;
+  }
+
+  return rawPath
+    .replace(/^\/api\/builder(\/|$)/, '/v1$1')
+    .replace(/^\/api\/tenant(\/|$)/, '/v1$1')
+    .replace(/^\/api\/auth\/users(\/|$)/, '/v1/users$1')
+    .replace(/^\/api\/auth\/invitations(\/|$)/, '/v1/invitations$1')
+    .replace(/^\/api\/auth\/roles(\/|$)/, '/v1/roles$1')
+    .replace(/^\/api\/auth\/departments(\/|$)/, '/v1/departments$1')
+    .replace(/^\/api\/auth\/sessions(\/|$)/, '/v1/sessions$1')
+    .replace(/^\/api(\/|$)/, '/v1$1');
+}
 
 const PLATFORM_ADMIN_ROLES = new Set(['SUPER_ADMIN', 'PLATFORM_ADMIN', 'SUPPORT_ADMIN', 'BILLING_ADMIN']);
 
@@ -514,14 +539,22 @@ export class AuthMiddleware implements NestMiddleware {
       });
     }
 
-    // 6. Default-Deny Route Allowlist & RBAC Enforcement on /v1/* (P0-SEC-009 / F-28 / SEC-TC-27)
-    // Quarantined or unmapped /v1/* routes are denied with 403 for ALL tenant callers (including owner & API keys).
+    // 6. Default-Deny Route Allowlist & RBAC Enforcement on BOTH /v1/* and legacy /api/* (P0-SEC-009 / RT-01 / SEC-TC-27)
+    // Quarantined, internal-only, or unmapped routes are denied with 403 for ALL tenant callers (including owner & API keys).
     const userRole = (tenantContext.role || '').toLowerCase();
     const isOwner = userRole === 'owner' || tenantContext.permissions?.includes('*');
 
-    if (!isAdminProtectedPath && path.startsWith('/v1/')) {
+    if (!isAdminProtectedPath && (path.startsWith('/v1/') || path.startsWith('/api/'))) {
+      const normalizedRbacPath = normalizePathForRbac(path);
+      if (!normalizedRbacPath) {
+        return res.status(HttpStatus.FORBIDDEN).json({
+          error: 'Access Denied: Internal endpoint is not externally accessible',
+          requestId,
+        });
+      }
+
       const match = ROUTE_PERMISSION_MAP.find((m) => {
-        const matchesPath = m.pattern.test(path);
+        const matchesPath = m.pattern.test(normalizedRbacPath);
         const matchesMethod = !m.method || m.method === req.method.toUpperCase();
         return matchesPath && matchesMethod;
       });

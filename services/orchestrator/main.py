@@ -866,8 +866,15 @@ async def get_provider_config(company_id: str, provider_type: str, provider_name
         if row:
             config = row["encrypted_config"]
             if isinstance(config, str):
+                stripped_cfg = config.strip()
+                if stripped_cfg.startswith('"'):
+                    try:
+                        config = json.loads(stripped_cfg)
+                    except json.JSONDecodeError:
+                        pass
+            if isinstance(config, str):
                 try:
-                    decrypted = crypto.decrypt(config)
+                    decrypted = crypto.decrypt_tenant_secret(company_id, config)
                     try:
                         return json.loads(decrypted)
                     except json.JSONDecodeError:
@@ -3764,57 +3771,30 @@ async def _generate_and_save_call_summary(company_id: str, call_id: str, message
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _tenant_id(request: Request) -> str:
-    import time, hmac, hashlib
-    jwt_secret = os.getenv("SUPABASE_JWT_SECRET", "")
-    company_id = request.headers.get("x-company-id") or request.headers.get("x-tenant-id")
-    auth_header = request.headers.get("Authorization", "")
+    from internal_auth import verify_internal_request
+    company_id = (request.headers.get("x-company-id") or request.headers.get("x-tenant-id") or "").strip()
+    auth_header = (request.headers.get("Authorization") or "").strip()
 
-    # Allow demo token & sandbox operations in non-production environments only
-    is_prod = os.getenv("ENVIRONMENT", "").lower() in ("production", "prod") or os.getenv("NODE_ENV", "").lower() in ("production", "prod")
-    if auth_header == "Bearer demo-token" or company_id == "00000000-0000-0000-0000-000000000000":
-        if is_prod and os.getenv("ALLOW_DEMO_AUTH", "false").lower() != "true":
-            raise HTTPException(status_code=403, detail="Demo authentication bypass is disabled in production")
-        return company_id or "00000000-0000-0000-0000-000000000000"
+    if auth_header == "Bearer demo-token":
+        is_local_dev = (
+            os.getenv("NODE_ENV", "").lower() == "development"
+            and os.getenv("ENABLE_DEMO_AUTH", "false").lower() == "true"
+        )
+        if not is_local_dev:
+            raise HTTPException(status_code=401, detail="Demo authentication is disabled")
+        return "00000000-0000-0000-0000-000000000000"
 
     if not company_id:
         raise HTTPException(status_code=401, detail="x-company-id header required")
+    try:
+        normalized_cid = str(uuid.UUID(company_id))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid company_id UUID") from exc
 
-    auth_header = request.headers.get("Authorization", "")
-    if auth_header.startswith("Bearer ") and jwt_secret:
-        token = auth_header[7:]
-        try:
-            claims = _pyjwt.decode(token, jwt_secret, algorithms=["HS256"], audience="authenticated")
-            jwt_company = claims.get("company_id") or claims.get("app_metadata", {}).get("company_id")
-            if jwt_company and str(jwt_company) != str(company_id):
-                raise HTTPException(status_code=403, detail="Company ID mismatch")
-            return company_id
-        except _pyjwt.ExpiredSignatureError:
-            raise HTTPException(status_code=401, detail="JWT expired")
-        except _pyjwt.InvalidAudienceError:
-            raise HTTPException(status_code=401, detail="JWT audience mismatch — token not issued for this service")
-        except _pyjwt.InvalidTokenError as e:
-            raise HTTPException(status_code=401, detail=f"Invalid JWT: {e}")
-
-    service_secret = os.getenv("SERVICE_AUTH_SECRET", "")
-    gateway_sig = request.headers.get("x-gateway-sig", "")
-    gateway_ts = request.headers.get("x-gateway-timestamp", "")
-    if gateway_sig and gateway_ts and service_secret:
-        try:
-            ts_ms = int(gateway_ts)
-            now_ms = int(time.time() * 1000)
-            if abs(now_ms - ts_ms) > 300_000:
-                raise HTTPException(status_code=401, detail="Gateway timestamp expired")
-        except ValueError:
-            raise HTTPException(status_code=401, detail="Invalid gateway timestamp format")
-
-        user_id = request.headers.get("x-user-id", "")
-        expected_payload = f"{company_id}:{user_id}:{gateway_ts}"
-        expected_sig = hmac.new(service_secret.encode(), expected_payload.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected_sig, gateway_sig):
-            raise HTTPException(status_code=403, detail="Invalid internal gateway signature")
-        return company_id
-
-    raise HTTPException(status_code=401, detail="Authentication required (JWT or Gateway Sig)")
+    verify_internal_request(request, expected_company_id=normalized_cid)
+    from tenant_db import set_current_tenant
+    set_current_tenant(normalized_cid)
+    return normalized_cid
 
 
 def _serialize_call(r) -> dict:
@@ -4037,6 +4017,11 @@ async def create_outbound_call(request: Request):
         raise
 
 
+DOMESTIC_ALLOWED_PROVIDERS = frozenset({
+    "hasab", "addisai", "vllm", "ollama", "local", "freeswitch_sip", "edge", "edge_tts",
+})
+
+
 @app.get("/v1/providers")
 @limiter.limit("60/minute")
 async def list_providers(request: Request):
@@ -4058,13 +4043,15 @@ async def list_providers(request: Request):
         cfg = r["encrypted_config"]
         key_preview = ""
         try:
-            dec = crypto.decrypt(cfg) if isinstance(cfg, str) else cfg
+            if isinstance(cfg, str) and cfg.strip().startswith('"'):
+                cfg = json.loads(cfg)
+            dec = crypto.decrypt_tenant_secret(company_id, cfg) if isinstance(cfg, str) else cfg
             data = json.loads(dec) if isinstance(dec, str) else dec
-            api_key = data.get("api_key", "")
+            api_key = str(data.get("api_key", "") or "")
             if api_key:
-                key_preview = f"{api_key[:4]}...{api_key[-4:]}" if len(api_key) > 8 else "***"
+                key_preview = f"••••{api_key[-4:]}" if len(api_key) >= 4 else "••••"
         except Exception:
-            key_preview = "***"
+            key_preview = "••••"
         result.append({
             "provider_type": r["provider_type"],
             "provider_name": r["provider_name"],
@@ -4078,13 +4065,33 @@ async def list_providers(request: Request):
 @app.put("/v1/providers/{provider_type}/{provider_name}")
 @limiter.limit("30/minute")
 async def upsert_provider_config(request: Request, provider_type: str, provider_name: str):
-    """Securely store an encrypted provider credential using AES-256-GCM envelope encryption."""
+    """Securely store an encrypted provider credential using per-tenant v1:gcm AES-256-GCM envelope encryption (RT-06)."""
     company_id = _tenant_id(request)
     body = await request.json()
     if not body or not isinstance(body, dict):
         raise HTTPException(status_code=400, detail="Invalid provider config payload")
 
-    encrypted_str = crypto.encrypt(json.dumps(body))
+    if any(isinstance(v, str) and ("••••" in v or v == "***") for v in body.values()):
+        raise HTTPException(status_code=400, detail="Masked credential placeholder cannot overwrite stored secret")
+
+    residency_enforced = DATA_RESIDENCY_MODE or os.getenv("DATA_RESIDENCY_MODE", "").lower() == "true"
+    if residency_enforced and provider_name.strip().lower() not in DOMESTIC_ALLOWED_PROVIDERS:
+        logger.error(
+            "DATA_RESIDENCY_VIOLATION",
+            company_id=company_id,
+            provider_type=provider_type,
+            provider_name=provider_name,
+        )
+        if db_pool:
+            await db_pool.execute(
+                """INSERT INTO audit_logs (company_id, action, entity_type, new_value)
+                   VALUES ($1, 'DATA_RESIDENCY_VIOLATION', 'provider_config', $2::jsonb)""",
+                uuid.UUID(company_id),
+                json.dumps({"provider_type": provider_type, "provider_name": provider_name}),
+            )
+        raise HTTPException(status_code=403, detail="Forbidden: External provider blocked by DATA_RESIDENCY_MODE")
+
+    encrypted_str = json.dumps(crypto.encrypt_tenant_secret(company_id, json.dumps(body)))
 
     existing = await db_pool.fetchrow(
         "SELECT id FROM provider_configs WHERE company_id = $1 AND provider_type = $2 AND provider_name = $3",
@@ -4190,8 +4197,24 @@ async def trigger_call_barge_in(call_id: str, request: Request):
     """
     Direct endpoint to trigger audio interruption (barge-in) for a call,
     stopping active TTS playback on FreeSWITCH or WebSockets.
-    Enforces single-supervisor takeover exclusivity.
+    Enforces strict tenant call ownership and single-supervisor takeover exclusivity (RT-03).
     """
+    company_id = _tenant_id(request)
+    try:
+        call_uuid = uuid.UUID(call_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid call_id UUID") from exc
+
+    if not db_pool:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+    owned = await db_pool.fetchrow(
+        "SELECT id FROM calls WHERE id = $1 AND company_id = $2",
+        call_uuid,
+        uuid.UUID(company_id),
+    )
+    if not owned:
+        raise HTTPException(status_code=404, detail="Call not found")
+
     from barge_in import barge_in_controller
     body = {}
     try:
@@ -4201,11 +4224,6 @@ async def trigger_call_barge_in(call_id: str, request: Request):
 
     supervisor_id = body.get("supervisor_id") or request.headers.get("x-user-id", "supervisor_default")
     supervisor_name = body.get("supervisor_name") or "Supervisor"
-    company_id = "default"
-    try:
-        company_id = _tenant_id(request)
-    except Exception:
-        company_id = request.headers.get("x-company-id", "default")
 
     result = barge_in_controller.acquire_takeover(
         call_uuid=call_id,
@@ -4238,8 +4256,24 @@ async def trigger_call_barge_in(call_id: str, request: Request):
 @app.post("/v1/calls/{call_id}/release-barge-in")
 async def release_call_barge_in(call_id: str, request: Request):
     """
-    Release an active supervisor barge-in lock and resume normal AI agent control.
+    Release an active supervisor barge-in lock and resume normal AI agent control (RT-03).
     """
+    company_id = _tenant_id(request)
+    try:
+        call_uuid = uuid.UUID(call_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid call_id UUID") from exc
+
+    if not db_pool:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+    owned = await db_pool.fetchrow(
+        "SELECT id FROM calls WHERE id = $1 AND company_id = $2",
+        call_uuid,
+        uuid.UUID(company_id),
+    )
+    if not owned:
+        raise HTTPException(status_code=404, detail="Call not found")
+
     from barge_in import barge_in_controller
     body = {}
     try:
@@ -4254,8 +4288,24 @@ async def release_call_barge_in(call_id: str, request: Request):
 @app.get("/v1/calls/{call_id}/barge-status")
 async def get_call_barge_status(call_id: str, request: Request):
     """
-    Get the current supervisor takeover status of a live call.
+    Get the current supervisor takeover status of a live call (RT-03).
     """
+    company_id = _tenant_id(request)
+    try:
+        call_uuid = uuid.UUID(call_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid call_id UUID") from exc
+
+    if not db_pool:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+    owned = await db_pool.fetchrow(
+        "SELECT id FROM calls WHERE id = $1 AND company_id = $2",
+        call_uuid,
+        uuid.UUID(company_id),
+    )
+    if not owned:
+        raise HTTPException(status_code=404, detail="Call not found")
+
     from barge_in import barge_in_controller
     status = barge_in_controller.get_barge_status(call_id)
     return {"call_id": call_id, **status}
@@ -4393,35 +4443,81 @@ async def get_stats(request: Request):
 @app.get("/admin/audit/verify-chain")
 async def verify_audit_chain(request: Request, company_id: Optional[str] = None):
     """
-    Verify the integrity of the audit log chain.
-    Returns: number of entries checked, first broken link (if any).
-    Only accessible via internal service auth (x-gateway-sig).
+    Verify the cryptographic SHA-256 integrity of a tenant's audit log hash chain (RT-07).
+    Only accessible via cryptographically signed internal auth (`x-service-auth` or `x-gateway-sig`).
     """
-    # Service-to-service auth only
-    service_secret = os.getenv("SERVICE_AUTH_SECRET", "")
-    sig = request.headers.get("x-gateway-sig", "")
-    if not sig or sig != service_secret:
-        raise HTTPException(status_code=403, detail="Service auth required")
-    
+    import hashlib
+    import hmac as _hmac
+    from internal_auth import verify_internal_request
+    from tenant_db import set_current_tenant
+
+    verify_internal_request(request, expected_company_id=company_id)
+    if not company_id:
+        raise HTTPException(status_code=400, detail="company_id UUID query parameter is required")
+    try:
+        comp_uuid = uuid.UUID(company_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid company_id UUID") from exc
+
+    set_current_tenant(str(comp_uuid))
     rows = await db_pool.fetch(
         """
-        SELECT id, chain_hash, prev_entry_id, created_at
+        SELECT
+            id,
+            id::text AS id_text,
+            company_id::text AS company_id_text,
+            entity_id::text AS entity_id_text,
+            action,
+            new_value::text AS new_value_text,
+            created_at::text AS created_at_text,
+            chain_hash,
+            prev_entry_id
         FROM audit_logs
-        WHERE ($1::uuid IS NULL OR company_id = $1)
-        ORDER BY created_at ASC
+        WHERE company_id = $1
+        ORDER BY created_at ASC, id ASC
         """,
-        uuid.UUID(company_id) if company_id else None
+        comp_uuid,
     )
-    
+
+    rows_by_id = {row["id"]: row for row in rows}
+    seen_prev_ids = set()
+    genesis_count = 0
     broken_at = None
-    for i, row in enumerate(rows):
-        if i == 0:
-            continue  # Skip genesis entry
-        prev = rows[i - 1]
-        if row["prev_entry_id"] != prev["id"]:
+
+    for row in rows:
+        prev_id = row["prev_entry_id"]
+        if prev_id is None:
+            genesis_count += 1
+            if genesis_count > 1:
+                broken_at = str(row["id"])
+                break
+            prev_hash = "genesis"
+        else:
+            if prev_id in seen_prev_ids:
+                broken_at = str(row["id"])
+                break
+            seen_prev_ids.add(prev_id)
+            prev_row = rows_by_id.get(prev_id)
+            if not prev_row or not prev_row["chain_hash"]:
+                broken_at = str(row["id"])
+                break
+            prev_hash = prev_row["chain_hash"]
+
+        entry_data = (
+            f"{row['id_text'] or ''}|"
+            f"{row['company_id_text'] or ''}|"
+            f"{row['entity_id_text'] or ''}|"
+            f"{row['action'] or ''}|"
+            f"{row['new_value_text'] or ''}|"
+            f"{row['created_at_text'] or ''}|"
+            f"{prev_hash}"
+        )
+        expected_hash = hashlib.sha256(entry_data.encode("utf-8")).hexdigest()
+        actual_hash = row["chain_hash"] or ""
+        if not actual_hash or not _hmac.compare_digest(expected_hash, actual_hash):
             broken_at = str(row["id"])
             break
-    
+
     return {
         "entries_verified": len(rows),
         "chain_intact": broken_at is None,
@@ -4505,7 +4601,7 @@ async def handle_twilio_message(
         await db_pool.execute(
             """
             INSERT INTO calls (id, company_id, agent_id, caller_number, status, start_time)
-            VALUES (, , , , NOW(), NOW())
+            VALUES ($1, $2, $3, $4, 'active', NOW())
             """,
             uuid.UUID(call_id), uuid.UUID(company_id), uuid.UUID(str(agent["agent_id"])), From
         )
@@ -4542,68 +4638,6 @@ async def handle_twilio_message(
     return PlainTextResponse(content=twiml, media_type="application/xml")
 
 
-@app.get("/api/capabilities")
-async def list_registered_capabilities():
-    """List all registered system and tenant capabilities from the kernel."""
-    try:
-        from capability_kernel import global_capability_registry
-        caps = global_capability_registry.list_capabilities()
-        return {
-            "status": "active",
-            "capabilities": [c.model_dump() if hasattr(c, "model_dump") else c.dict() for c in caps],
-        }
-    except Exception as e:
-        return {"status": "error", "message": str(e), "capabilities": []}
-
-
-@app.get("/api/crew/status")
-async def get_crew_status():
-    """Get status and registered agents in the CrewEngine workflow layer."""
-    try:
-        from crew_engine.agents.receptionist import receptionist_agent
-        from crew_engine.agents.sales import sales_agent
-        from crew_engine.agents.support import support_agent
-        return {
-            "engine": "CrewEngine v2.4",
-            "execution_mode": "dual_path_hybrid",
-            "agents": [
-                {"name": receptionist_agent.name, "role": receptionist_agent.role, "goal": receptionist_agent.goal},
-                {"name": sales_agent.name, "role": sales_agent.role, "goal": sales_agent.goal},
-                {"name": support_agent.name, "role": support_agent.role, "goal": support_agent.goal},
-            ],
-            "flows": ["MarkovaCallFlow", "MarkovaOnboardingFlow"],
-        }
-    except Exception as e:
-        return {"status": "error", "message": str(e)}
-
-
-@app.post("/api/crew/test-flow")
-async def test_crew_flow(request: Request):
-    """Test execution of MarkovaCallFlow for a given transcript."""
-    body = await request.json()
-    transcript = body.get("transcript", "")
-    tenant_id = body.get("tenant_id", "default-test")
-    
-    try:
-        from crew_engine.flows.call_flow import MarkovaCallFlow, CallState
-        flow = MarkovaCallFlow(
-            initial_state=CallState(
-                call_id=f"test_{int(time.time())}",
-                tenant_id=tenant_id,
-                transcript=transcript,
-            )
-        )
-        flow.classify_caller_intent()
-        response = flow.execute_specialist_agent()
-        return {
-            "status": "SUCCESS",
-            "intent": flow.state.intent,
-            "response": response,
-        }
-    except Exception as e:
-        return {"status": "FAILED", "error": str(e)}
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # PHASE 4: AGENT STUDIO TESTING & DEPLOYMENT
 # ─────────────────────────────────────────────────────────────────────────────
@@ -4623,25 +4657,37 @@ async def startup_registry():
 @app.post("/api/agents/{agent_id}/deploy")
 @app.post("/v1/agents/{agent_id}/deploy")
 async def deploy_agent(agent_id: str, request: Request):
+    company_id = _tenant_id(request)
     try:
-        company_id = _tenant_id(request)
-    except Exception:
-        company_id = request.headers.get("x-company-id") or request.headers.get("x-tenant-id") or "00000000-0000-0000-0000-000000000000"
+        agent_uuid = uuid.UUID(agent_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid agent_id UUID") from exc
+
+    if not db_pool:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+    agent_row = await db_pool.fetchrow(
+        "SELECT * FROM agents WHERE id = $1 AND company_id = $2",
+        agent_uuid,
+        uuid.UUID(company_id),
+    )
+    if not agent_row:
+        raise HTTPException(status_code=404, detail="Agent not found")
+
     body = await request.json()
-    
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid deploy payload")
+    body["company_id"] = company_id
+
     if not agent_registry:
         raise HTTPException(status_code=503, detail="Agent Registry not ready")
-        
+
     await agent_registry.deploy(agent_id, body)
     return {"status": "success", "message": "Agent deployed"}
 
 @app.post("/api/agents/{agent_id}/voice-preview")
 @app.post("/v1/agents/{agent_id}/voice-preview")
 async def preview_voice(agent_id: str, request: Request):
-    try:
-        company_id = _tenant_id(request)
-    except Exception:
-        company_id = request.headers.get("x-company-id") or request.headers.get("x-tenant-id") or "00000000-0000-0000-0000-000000000000"
+    company_id = _tenant_id(request)
     body = await request.json()
     
     text = body.get("text", "Hello, this is a test.")
@@ -4683,47 +4729,42 @@ test_sessions = {}
 @app.post("/api/agents/{agent_id}/test-call")
 @app.post("/v1/agents/{agent_id}/test-call")
 async def create_test_call(agent_id: str, request: Request):
+    company_id = _tenant_id(request)
     try:
-        company_id = _tenant_id(request)
-    except Exception:
-        company_id = request.headers.get("x-company-id") or request.headers.get("x-tenant-id") or "00000000-0000-0000-0000-000000000000"
-    
+        agent_uuid = uuid.UUID(agent_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid agent_id UUID") from exc
+
+    if not db_pool:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+    agent_row = await db_pool.fetchrow(
+        "SELECT * FROM agents WHERE id = $1 AND company_id = $2",
+        agent_uuid,
+        uuid.UUID(company_id),
+    )
+    if not agent_row:
+        raise HTTPException(status_code=404, detail="Agent not found")
+
     # Check if request provided active draft config
     body = {}
     try:
         body = await request.json()
     except Exception:
         pass
-        
+
     config = body.get("config") or body
     if not isinstance(config, dict) or not config.get("prompt"):
         config = None
         if agent_registry:
             try:
-                config = await agent_registry.get_config(agent_id)
+                reg_cfg = await agent_registry.get_config(agent_id)
+                if isinstance(reg_cfg, dict) and str(reg_cfg.get("company_id", "")) == company_id:
+                    config = reg_cfg
             except Exception:
                 config = None
-        if not config and db_pool:
-            try:
-                agent_uuid = uuid.UUID(agent_id)
-                comp_uuid = uuid.UUID(company_id)
-                row = await db_pool.fetchrow("SELECT * FROM agents WHERE id = $1 AND company_id = $2", agent_uuid, comp_uuid)
-                if row:
-                    config = dict(row)
-            except (ValueError, TypeError, Exception):
-                pass
-                
-    if not config:
-        config = {
-            "id": agent_id,
-            "name": "Markova Test Agent",
-            "prompt": "You are Markova, a helpful AI voice assistant for Markova AI Call Center. Respond concisely in Amharic or English.",
-            "voice_provider": "edge_tts",
-            "voice_id": "am-ET-MekdesNeural",
-            "model_provider": "groq",
-            "model_id": "groq/compound-mini"
-        }
-        
+        if not config:
+            config = dict(agent_row)
+
     session_id = str(uuid.uuid4())
     test_sessions[session_id] = {
         "agent_id": agent_id,

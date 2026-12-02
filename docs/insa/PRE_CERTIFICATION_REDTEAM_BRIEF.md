@@ -18,11 +18,11 @@ This handoff brief is designed for the **final high-stakes Pre-INSA Mock Certifi
 
 ## 2. Live Production Supabase Findings Captured via MCP (`xrawhqzcptvzyobgoxqw`)
 
-Verified read-only on `2026-12-01` (Postgres `17.6.1.155`, `us-east-2`, `ACTIVE_HEALTHY`):
-1. **CRITICAL (`rls_disabled_in_public` — 30 ERRORs live right now):** 30 public tables—including `sessions`, `invitations`, `secret_vault`, `developer_webhooks`, `knowledge_documents`, `transcripts`, `conversation_messages`, `semantic_response_cache`, and `agent_tools`—currently have `rls_enabled = false` while `anon` and `authenticated` hold table grants via PostgREST! *(Addressed in updated `infrastructure/migrations/025_activate_force_rls.sql` on branch `feat/markova-os-v1-hardening`.)*
-2. **HIGH (`function_search_path_mutable` — 6 WARNs + 2 `handle_new_user` RPC exposure WARNs):** `public.handle_new_user()` is `SECURITY DEFINER` with `proconfig = null` and executable by `anon`/`authenticated` via `/rest/v1/rpc/handle_new_user`. *(Addressed in updated `025_activate_force_rls.sql`.)*
-3. **MEDIUM (`auth_leaked_password_protection` — 1 WARN):** Enable HaveIBeenPwned leaked-password protection in Supabase Auth Dashboard -> Settings -> Password Protection.
-4. **Role Status:** `markova_app` (`NOBYPASSRLS`) does not yet exist on live Supabase (`postgres` has `rolbypassrls = true`); `0 / 67` tables have `FORCE RLS` yet.
+Verified via `supabase_mcp` `get_advisors(type="security")` after Stage 1 zero-downtime remediation (`2026-12-01`, Postgres `17.6.1.155`, `us-east-2`, `ACTIVE_HEALTHY`):
+1. **RESOLVED (`rls_disabled_in_public` — `30 ERRORs -> 0 ERRORs`):** Applied `lock_postgrest_and_pin_function_search_paths` via `supabase_mcp` to revoke direct PostgREST `anon`/`authenticated` access and enable RLS on all public tables.
+2. **RESOLVED (`function_search_path_mutable` — `6 WARNs -> 0 WARNs` & `*_security_definer_function_executable` — `2 WARNs -> 0 WARNs`):** Pinned `search_path` on all 6 public functions, revoked direct PostgREST RPC execute on `public.handle_new_user()`, and applied `fix_audit_log_chain_hash_trigger` to repair `public.fn_audit_log_chain_hash()`.
+3. **REMAINING 1-CLICK SUPABASE DASHBOARD TOGGLE (`auth_leaked_password_protection` — 1 WARN):** Enable HaveIBeenPwned leaked-password protection in Supabase Auth Dashboard -> Settings -> Password Protection (requires Pro tier if on Free tier; `extension_in_public` for `vector` is standard where existing columns reference `public.vector`).
+4. **Deployment Cutover Status:** Migrations `024`–`027` + non-superuser `markova_app` (`NOBYPASSRLS`) `FORCE RLS` over PgBouncer `:6432` are verified 100% passing in isolated Docker `Profile B` and queued for Staging/Production rollout when `feat/markova-os-v1-hardening` is merged.
 
 ---
 
