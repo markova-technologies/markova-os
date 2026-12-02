@@ -391,6 +391,128 @@ AS $$
         (SELECT COUNT(*) FROM public.calls WHERE status IN ('completed', 'transferred'));
 $$;
 
+CREATE OR REPLACE FUNCTION public.auth_lookup_company_by_slug(p_slug TEXT)
+RETURNS TABLE (
+    id UUID,
+    name VARCHAR,
+    slug VARCHAR,
+    logo_url TEXT,
+    plan VARCHAR,
+    status VARCHAR
+)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+    SELECT
+        c.id,
+        c.name::varchar,
+        c.slug::varchar,
+        c.logo_url::text,
+        COALESCE(c.plan::text, 'starter')::varchar,
+        COALESCE(c.status, 'active')::varchar
+    FROM public.companies c
+    WHERE LOWER(c.slug) = LOWER(TRIM(p_slug))
+    LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION public.auth_verify_workspace_membership(p_user_id UUID, p_company_id UUID)
+RETURNS TABLE (
+    company_id UUID,
+    role VARCHAR,
+    status VARCHAR,
+    company_name VARCHAR,
+    company_slug VARCHAR,
+    plan VARCHAR,
+    user_name VARCHAR,
+    user_email VARCHAR,
+    pver INTEGER
+)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+    SELECT
+        uc.company_id,
+        COALESCE(uc.role, 'viewer')::varchar AS role,
+        COALESCE(uc.status, 'active')::varchar AS status,
+        c.name::varchar AS company_name,
+        c.slug::varchar AS company_slug,
+        COALESCE(c.plan::text, 'starter')::varchar AS plan,
+        u.name::varchar AS user_name,
+        u.email::varchar AS user_email,
+        COALESCE(u.permissions_version, 1)::integer AS pver
+    FROM public.user_companies uc
+    JOIN public.companies c ON c.id = uc.company_id
+    JOIN public.users u ON u.id = uc.user_id
+    WHERE uc.user_id = p_user_id
+      AND uc.company_id = p_company_id
+      AND COALESCE(uc.status, 'active') = 'active'
+      AND COALESCE(u.status, 'active') = 'active'
+      AND COALESCE(c.status, 'active') = 'active'
+    LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION public.platform_admin_list_agents()
+RETURNS TABLE (
+    id UUID,
+    name VARCHAR,
+    prompt TEXT,
+    voice_provider VARCHAR,
+    voice_id VARCHAR,
+    model_provider VARCHAR,
+    model_id VARCHAR,
+    company_id UUID,
+    company_name VARCHAR
+)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+    SELECT
+        a.id,
+        a.name::varchar,
+        a.prompt::text,
+        a.voice_provider::varchar,
+        a.voice_id::varchar,
+        a.model_provider::varchar,
+        a.model_id::varchar,
+        a.company_id,
+        c.name::varchar AS company_name
+    FROM public.agents a
+    JOIN public.companies c ON a.company_id = c.id
+    ORDER BY a.created_at DESC;
+$$;
+
+CREATE OR REPLACE FUNCTION public.platform_admin_list_clients()
+RETURNS TABLE (
+    id UUID,
+    name VARCHAR,
+    email VARCHAR,
+    role VARCHAR,
+    status VARCHAR,
+    company_id UUID,
+    company_name VARCHAR,
+    plan VARCHAR
+)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $$
+    SELECT
+        u.id,
+        u.name::varchar,
+        u.email::varchar,
+        u.role::varchar,
+        COALESCE(u.status, 'active')::varchar AS status,
+        u.company_id,
+        c.name::varchar AS company_name,
+        COALESCE(c.plan::text, 'starter')::varchar AS plan
+    FROM public.users u
+    JOIN public.companies c ON u.company_id = c.id
+    ORDER BY u.created_at DESC;
+$$;
+
 REVOKE ALL ON FUNCTION public.auth_lookup_user_by_email(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.gateway_verify_api_key_hash(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.telephony_resolve_inbound_did(TEXT) FROM PUBLIC;
@@ -399,6 +521,10 @@ REVOKE ALL ON FUNCTION public.auth_lookup_session_tenant(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.auth_check_slug_exists(TEXT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.platform_admin_list_companies() FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.platform_admin_global_stats() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.auth_lookup_company_by_slug(TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.auth_verify_workspace_membership(UUID, UUID) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.platform_admin_list_agents() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.platform_admin_list_clients() FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION public.auth_lookup_user_by_email(TEXT) TO markova_app;
 GRANT EXECUTE ON FUNCTION public.gateway_verify_api_key_hash(TEXT) TO markova_app;
@@ -408,6 +534,10 @@ GRANT EXECUTE ON FUNCTION public.auth_lookup_session_tenant(TEXT) TO markova_app
 GRANT EXECUTE ON FUNCTION public.auth_check_slug_exists(TEXT) TO markova_app;
 GRANT EXECUTE ON FUNCTION public.platform_admin_list_companies() TO markova_app;
 GRANT EXECUTE ON FUNCTION public.platform_admin_global_stats() TO markova_app;
+GRANT EXECUTE ON FUNCTION public.auth_lookup_company_by_slug(TEXT) TO markova_app;
+GRANT EXECUTE ON FUNCTION public.auth_verify_workspace_membership(UUID, UUID) TO markova_app;
+GRANT EXECUTE ON FUNCTION public.platform_admin_list_agents() TO markova_app;
+GRANT EXECUTE ON FUNCTION public.platform_admin_list_clients() TO markova_app;
 
 -- 7. Pin `search_path` on ALL existing public functions (preserving `extensions` schema on Supabase for `pgcrypto.digest`)
 --    & revoke direct PostgREST RPC execute on `handle_new_user()`

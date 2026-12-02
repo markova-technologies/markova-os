@@ -793,71 +793,65 @@ async function verifyUpstreamSupabaseToken(token) {
   throw new Error(`Unsupported upstream Supabase JWT algorithm: ${alg}`);
 }
 
-app.post(['/api/auth/exchange-supabase', '/v1/auth/exchange-supabase'], async (req, res) => {
-  if ((process.env.AUTH_MODE || 'hybrid').toLowerCase() === 'local') {
-    return res.status(404).json({ error: 'Supabase token exchange is disabled in local/on-premise auth mode' });
+async function provisionOrResolveSupabaseUser(supaClaims, req = {}) {
+  const email = String(supaClaims.email || '').trim().toLowerCase();
+  const subId = supaClaims.sub;
+  if (!email) {
+    const err = new Error('Verified email claim missing from Supabase token');
+    err.statusCode = 401;
+    throw err;
   }
 
-  const upstreamToken =
-    req.body?.supabaseAccessToken ||
-    (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : null);
-  if (!upstreamToken) {
-    return res.status(400).json({ error: 'supabaseAccessToken is required' });
-  }
+  const lookupRes = await pool.query('SELECT * FROM public.auth_lookup_user_by_email($1)', [email]);
+  let user = lookupRes.rows[0];
 
-  try {
-    const supaClaims = await verifyUpstreamSupabaseToken(upstreamToken);
-    const email = String(supaClaims.email || '').trim().toLowerCase();
-    const subId = supaClaims.sub;
-    if (!email) {
-      return res.status(401).json({ error: 'Verified email claim missing from Supabase token' });
-    }
+  // Auto-provision first-time OAuth user cleanly in their own isolated company under FORCE RLS (BUG-01)
+  if (!user) {
+    const newCompanyId = uuidv4();
+    const displayName = supaClaims.user_metadata?.full_name || supaClaims.user_metadata?.name || email.split('@')[0];
+    const compName = supaClaims.user_metadata?.companyName || `${displayName}'s Workspace`;
+    const baseSlug = `${compName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 32) || 'workspace'}-${crypto.randomBytes(3).toString('hex')}`;
 
-    let userRes = await pool.query(
-      'SELECT id, company_id, name, email, role, status, COALESCE(permissions_version, 1) AS pver FROM users WHERE LOWER(email) = $1 LIMIT 1',
-      [email]
-    );
-    let user = userRes.rows[0];
-
-    // Auto-provision first-time OAuth user cleanly in their own isolated company
-    if (!user) {
+    user = await runWithTenantContext(newCompanyId, async () => {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
-        const displayName = supaClaims.user_metadata?.full_name || supaClaims.user_metadata?.name || email.split('@')[0];
-        const compName = supaClaims.user_metadata?.companyName || `${displayName}'s Workspace`;
-        const slug = `${compName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 32)}-${crypto.randomBytes(3).toString('hex')}`;
-        const compIns = await client.query(
-          "INSERT INTO companies (name, slug, plan, status) VALUES ($1, $2, 'starter', 'active') RETURNING id, name, slug, plan",
-          [compName, slug]
+        await client.query("SELECT set_config('app.current_tenant', $1, true)", [newCompanyId]);
+        await client.query(
+          "INSERT INTO companies (id, name, slug, plan, status) VALUES ($1, $2, $3, 'starter', 'active')",
+          [newCompanyId, compName, baseSlug]
         );
-        const newComp = compIns.rows[0];
         const randomHash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 12);
         const uIns = await client.query(
           `INSERT INTO users (id, company_id, name, email, password_hash, role, status)
            VALUES (COALESCE($1::uuid, gen_random_uuid()), $2, $3, $4, $5, 'owner', 'active')
-           ON CONFLICT (email) DO UPDATE SET name = EXCLUDED.name
-           RETURNING id, company_id, name, email, role, status, COALESCE(permissions_version, 1) AS pver`,
-          [subId || null, newComp.id, displayName, email, randomHash]
+           RETURNING id, company_id, name, email, role, status, COALESCE(permissions_version, 1) AS permissions_version`,
+          [subId || null, newCompanyId, displayName, email, randomHash]
         );
-        user = uIns.rows[0];
+        const createdUser = uIns.rows[0];
         await client.query(
           "INSERT INTO user_companies (user_id, company_id, role, status) VALUES ($1, $2, 'owner', 'active') ON CONFLICT DO NOTHING",
-          [user.id, user.company_id]
-        ).catch(() => {});
+          [createdUser.id, newCompanyId]
+        );
+        await client.query('INSERT INTO usage_metrics (company_id) VALUES ($1) ON CONFLICT DO NOTHING', [newCompanyId]).catch(() => {});
         await client.query('COMMIT');
+        return createdUser;
       } catch (provErr) {
-        await client.query('ROLLBACK');
+        await client.query('ROLLBACK').catch(() => {});
         throw provErr;
       } finally {
         client.release();
       }
-    }
+    });
+  }
 
-    if (user.status && user.status !== 'active') {
-      return res.status(403).json({ error: 'Account is suspended or deactivated' });
-    }
+  if (user.status && user.status !== 'active') {
+    const err = new Error('Account is suspended or deactivated');
+    err.statusCode = 403;
+    throw err;
+  }
 
+  return runWithTenantContext(user.company_id, async () => {
     const compRes = await pool.query('SELECT id, name, slug, logo_url, plan FROM companies WHERE id = $1', [user.company_id]);
     const company = compRes.rows[0] || { name: 'Markova OS', plan: 'starter' };
 
@@ -868,7 +862,7 @@ app.post(['/api/auth/exchange-supabase', '/v1/auth/exchange-supabase'], async (r
        WHERE ur.user_id = $1`,
       [user.id]
     ).catch(() => ({ rows: [] }));
-    let permissions = permRes.rows.map((r) => r.action);
+    const permissions = permRes.rows.map((r) => r.action);
     if ((user.role || '').toLowerCase() === 'owner' && !permissions.includes('*')) {
       permissions.unshift('*');
     }
@@ -877,11 +871,21 @@ app.post(['/api/auth/exchange-supabase', '/v1/auth/exchange-supabase'], async (r
     const refreshToken = crypto.randomBytes(40).toString('hex');
     const refreshTokenHash = sha256Hex(refreshToken);
     const refreshExpiresAt = new Date(Date.now() + REFRESH_TOKEN_DAYS * 24 * 60 * 60 * 1000);
+    const pver = user.permissions_version || user.pver || 1;
 
     await pool.query(
       `INSERT INTO sessions (id, user_id, company_id, device_info, ip_address, expires_at, refresh_token_hash, family_id)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [sessionId, user.id, user.company_id, { userAgent: req.headers['user-agent'], authSource: 'supabase_exchange' }, req.ip || '127.0.0.1', refreshExpiresAt.toISOString(), refreshTokenHash, sessionId]
+      [
+        sessionId,
+        user.id,
+        user.company_id,
+        { userAgent: req.headers?.['user-agent'], authSource: 'supabase_exchange' },
+        req.ip || '127.0.0.1',
+        refreshExpiresAt.toISOString(),
+        refreshTokenHash,
+        sessionId,
+      ]
     );
 
     const token = signTenantJwt({
@@ -891,12 +895,12 @@ app.post(['/api/auth/exchange-supabase', '/v1/auth/exchange-supabase'], async (r
       name: user.name,
       role: user.role,
       sessionId,
-      pver: user.pver || 1,
+      pver,
       permissions,
       subscriptionPlan: company.plan || 'starter',
     });
 
-    res.json({
+    return {
       success: true,
       token,
       refreshToken,
@@ -911,10 +915,29 @@ app.post(['/api/auth/exchange-supabase', '/v1/auth/exchange-supabase'], async (r
         role: user.role,
         permissions,
       },
-    });
+    };
+  });
+}
+
+app.post(['/api/auth/exchange-supabase', '/v1/auth/exchange-supabase'], async (req, res) => {
+  if ((process.env.AUTH_MODE || 'hybrid').toLowerCase() === 'local') {
+    return res.status(404).json({ error: 'Supabase token exchange is disabled in local/on-premise auth mode' });
+  }
+
+  const upstreamToken =
+    req.body?.supabaseAccessToken ||
+    (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : null);
+  if (!upstreamToken) {
+    return res.status(400).json({ error: 'supabaseAccessToken is required' });
+  }
+
+  try {
+    const supaClaims = await verifyUpstreamSupabaseToken(upstreamToken);
+    const result = await provisionOrResolveSupabaseUser(supaClaims, req);
+    return res.json(result);
   } catch (err) {
     console.error('Supabase Token Exchange Error:', err.message);
-    res.status(401).json({ error: 'Invalid or expired Supabase session token' });
+    return res.status(err.statusCode || 401).json({ error: err.statusCode ? err.message : 'Invalid or expired Supabase session token' });
   }
 });
 
@@ -1346,7 +1369,7 @@ app.post(['/api/auth/logout', '/v1/auth/logout'], async (req, res) => {
   }
 });
 
-// Workspace Switcher for Multi-Org Users (`user_companies` — P0-AUTH-002 / F-02)
+// Workspace Switcher for Multi-Org Users (`user_companies` — P0-AUTH-002 / F-02 / BUG-02)
 app.post(['/api/auth/switch-workspace', '/v1/auth/switch-workspace'], async (req, res) => {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -1358,14 +1381,25 @@ app.post(['/api/auth/switch-workspace', '/v1/auth/switch-workspace'], async (req
   try {
     const decoded = verifyMarkovaJwt(authHeader.slice(7).trim(), { audience: 'markova-tenant' });
     const userId = decoded.sub || decoded.userId;
+    const oldSid = decoded.sid || decoded.sessionId;
+    const tokenPver = typeof decoded.pver === 'number' ? decoded.pver : null;
+
+    if (redisClient.isReady) {
+      const [revNew, revLegacy, suspended, pverStr] = await redisClient.mGet([
+        oldSid ? `revoked_sid:${oldSid}` : '__noop_1__',
+        oldSid ? `session_revoked:${oldSid}` : '__noop_2__',
+        `user_suspended:${userId}`,
+        `user_pver:${userId}`,
+      ]);
+      if (revNew || revLegacy) return res.status(401).json({ error: 'Session has been revoked', code: 'SESSION_REVOKED' });
+      if (suspended) return res.status(401).json({ error: 'User account has been suspended', code: 'USER_SUSPENDED' });
+      if (tokenPver !== null && pverStr !== null && Number(pverStr) > tokenPver) {
+        return res.status(401).json({ error: 'Permissions updated. Please refresh your session.', code: 'PERMISSIONS_STALE' });
+      }
+    }
 
     const memRes = await pool.query(
-      `SELECT uc.company_id, uc.role, uc.status, c.name AS company_name, c.slug AS company_slug, c.plan,
-              u.name, u.email, COALESCE(u.permissions_version, 1) AS pver
-       FROM user_companies uc
-       JOIN companies c ON c.id = uc.company_id
-       JOIN users u ON u.id = uc.user_id
-       WHERE uc.user_id = $1 AND uc.company_id = $2 AND uc.status = 'active'`,
+      'SELECT * FROM public.auth_verify_workspace_membership($1::uuid, $2::uuid)',
       [userId, targetCompanyId]
     );
     if (memRes.rows.length === 0) {
@@ -1373,37 +1407,72 @@ app.post(['/api/auth/switch-workspace', '/v1/auth/switch-workspace'], async (req
     }
 
     const m = memRes.rows[0];
-    await pool.query('UPDATE users SET company_id = $1, role = $2 WHERE id = $3', [m.company_id, m.role, userId]);
+    return runWithTenantContext(m.company_id, async () => {
+      let permissions = [];
+      if ((m.role || '').toLowerCase() === 'owner') {
+        permissions = ['*'];
+      } else {
+        const fallbackPermRes = await pool.query(
+          `SELECT p.action
+           FROM permissions p
+           JOIN role_permissions rp ON p.id = rp.permission_id
+           JOIN roles r ON rp.role_id = r.id
+           WHERE LOWER(r.name) = LOWER($1) AND (r.company_id = $2 OR r.company_id IS NULL)`,
+          [m.role, m.company_id]
+        );
+        permissions = fallbackPermRes.rows.map((r) => r.action);
+      }
 
-    const permissions = m.role === 'owner' ? ['*'] : [];
-    const sessionId = decoded.sid || decoded.sessionId || uuidv4();
-    const token = signTenantJwt({
-      userId,
-      email: m.email,
-      companyId: m.company_id,
-      name: m.name,
-      role: m.role,
-      sessionId,
-      pver: m.pver,
-      permissions,
-      subscriptionPlan: m.plan || 'starter',
-    });
+      const sessionId = uuidv4();
+      const refreshToken = crypto.randomBytes(40).toString('hex');
+      const refreshTokenHash = sha256Hex(refreshToken);
+      const refreshExpiresAt = new Date(Date.now() + REFRESH_TOKEN_DAYS * 24 * 60 * 60 * 1000);
 
-    res.json({
-      success: true,
-      token,
-      user: {
-        id: userId,
-        company_id: m.company_id,
-        company_name: m.company_name,
-        company_slug: m.company_slug,
-        name: m.name,
-        email: m.email,
+      await pool.query(
+        `INSERT INTO sessions (id, user_id, company_id, device_info, ip_address, expires_at, refresh_token_hash, family_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          sessionId,
+          userId,
+          m.company_id,
+          { userAgent: req.headers['user-agent'], authSource: 'switch_workspace' },
+          req.ip || '127.0.0.1',
+          refreshExpiresAt.toISOString(),
+          refreshTokenHash,
+          sessionId,
+        ]
+      );
+
+      const token = signTenantJwt({
+        userId,
+        email: m.user_email,
+        companyId: m.company_id,
+        name: m.user_name,
         role: m.role,
-      },
+        sessionId,
+        pver: m.pver || 1,
+        permissions,
+        subscriptionPlan: m.plan || 'starter',
+      });
+
+      return res.json({
+        success: true,
+        token,
+        refreshToken,
+        user: {
+          id: userId,
+          company_id: m.company_id,
+          company_name: m.company_name,
+          company_slug: m.company_slug,
+          name: m.user_name,
+          email: m.user_email,
+          role: m.role,
+          permissions,
+        },
+      });
     });
   } catch (err) {
-    res.status(401).json({ error: 'Invalid authentication token' });
+    return res.status(401).json({ error: 'Invalid authentication token' });
   }
 });
 
@@ -1423,7 +1492,38 @@ app.get(['/api/auth/me', '/v1/auth/me', '/v1/users/me'], authenticateUser, async
     );
 
     if (userRes.rows.length === 0) {
-      return res.status(404).json({ error: 'User not found' });
+      // Multi-org switched workspace member: verify active membership in req.user.companyId via SECURITY DEFINER RPC
+      const memRes = await pool.query(
+        'SELECT * FROM public.auth_verify_workspace_membership($1::uuid, $2::uuid)',
+        [req.user.userId, req.user.companyId]
+      );
+      if (memRes.rows.length === 0) {
+        return res.status(404).json({ error: 'User not found' });
+      }
+      const m = memRes.rows[0];
+      const permissions = Array.isArray(req.user.permissions) ? [...req.user.permissions] : [];
+      if ((m.role || '').toLowerCase() === 'owner' && !permissions.includes('*')) {
+        permissions.unshift('*');
+      }
+      return res.json({
+        id: req.user.userId,
+        company_id: m.company_id,
+        company_name: m.company_name,
+        company_slug: m.company_slug,
+        company_logo: null,
+        name: m.user_name,
+        email: m.user_email,
+        role: m.role,
+        status: m.status,
+        avatar_url: null,
+        phone: null,
+        bio: null,
+        notification_prefs: {},
+        department_id: null,
+        department_name: null,
+        created_at: null,
+        permissions
+      });
     }
 
     const row = userRes.rows[0];
@@ -1440,7 +1540,7 @@ app.get(['/api/auth/me', '/v1/auth/me', '/v1/users/me'], authenticateUser, async
       `, [row.role, row.company_id]);
       permissions = permsRes.rows.map(r => r.action);
     }
-    if ((row.role || '').toLowerCase() === 'owner' || (row.role || '').toLowerCase() === 'superadmin') {
+    if ((row.role || '').toLowerCase() === 'owner') {
       if (!permissions.includes('*')) permissions.unshift('*');
     }
 
@@ -3003,7 +3103,7 @@ app.delete(['/api/auth/sessions/:id', '/v1/sessions/:id'], authenticateUser, asy
 // WORKSPACE SCOPED DOMAIN & LOGIN SYSTEM
 // ============================================================================
 
-// 1. Resolve Workspace Metadata by Slug (Public)
+// 1. Resolve Workspace Metadata by Slug (Public — SECURITY DEFINER RPC under FORCE RLS, BUG-02)
 app.get(['/api/workspace/:slug', '/v1/workspace/:slug'], async (req, res) => {
   const { slug } = req.params;
   if (!slug) {
@@ -3012,10 +3112,7 @@ app.get(['/api/workspace/:slug', '/v1/workspace/:slug'], async (req, res) => {
 
   try {
     const cleanSlug = slug.trim().toLowerCase();
-    const result = await pool.query(
-      'SELECT id, name, slug, logo_url, status FROM companies WHERE LOWER(slug) = LOWER($1) LIMIT 1',
-      [cleanSlug]
-    );
+    const result = await pool.query('SELECT * FROM public.auth_lookup_company_by_slug($1)', [cleanSlug]);
 
     if (result.rows.length === 0) {
       return res.status(404).json({ error: 'Workspace not found' });
@@ -3041,7 +3138,7 @@ app.get(['/api/workspace/:slug', '/v1/workspace/:slug'], async (req, res) => {
   }
 });
 
-// 2. Company-Scoped Workspace Login (Public)
+// 2. Company-Scoped Workspace Login (Public — SECURITY DEFINER bootstrap + FORCE RLS + hashed refresh + signTenantJwt, BUG-02)
 app.post(['/api/auth/workspace-login', '/v1/auth/workspace-login'], async (req, res) => {
   const { slug, email, password } = req.body;
 
@@ -3053,11 +3150,8 @@ app.post(['/api/auth/workspace-login', '/v1/auth/workspace-login'], async (req, 
   const cleanEmail = email.trim().toLowerCase();
 
   try {
-    // 1. Resolve company by slug
-    const companyRes = await pool.query(
-      'SELECT id, name, slug, logo_url, plan, status FROM companies WHERE LOWER(slug) = LOWER($1) LIMIT 1',
-      [cleanSlug]
-    );
+    // 1. Resolve company by slug via SECURITY DEFINER RPC
+    const companyRes = await pool.query('SELECT * FROM public.auth_lookup_company_by_slug($1)', [cleanSlug]);
 
     if (companyRes.rows.length === 0) {
       return res.status(404).json({ error: 'Workspace not found. Please verify your workspace link.' });
@@ -3073,15 +3167,13 @@ app.post(['/api/auth/workspace-login', '/v1/auth/workspace-login'], async (req, 
     try {
       const attempts = await redisClient.get(rateLimitKey);
       if (attempts && parseInt(attempts, 10) >= 5) {
+        res.setHeader('Retry-After', '900');
         return res.status(429).json({ error: 'Too many failed login attempts. Please try again in 15 minutes.' });
       }
     } catch (e) {}
 
-    // 2. Find user by email
-    const userRes = await pool.query(
-      'SELECT id, company_id, name, email, password_hash, role, status FROM users WHERE LOWER(email) = LOWER($1)',
-      [cleanEmail]
-    );
+    // 2. Find user by email via SECURITY DEFINER RPC
+    const userRes = await pool.query('SELECT * FROM public.auth_lookup_user_by_email($1)', [cleanEmail]);
 
     if (userRes.rows.length === 0) {
       return res.status(401).json({ error: 'Invalid email or password' });
@@ -3089,12 +3181,20 @@ app.post(['/api/auth/workspace-login', '/v1/auth/workspace-login'], async (req, 
 
     const user = userRes.rows[0];
 
-    // 3. CROSS-ORG ISOLATION CHECK: Verify user belongs to this specific company!
+    // 3. CROSS-ORG ISOLATION CHECK: Verify user belongs to this specific company (primary or user_companies)!
+    let effectiveRole = user.role;
     if (user.company_id !== company.id) {
-      return res.status(403).json({
-        error: `Your account is not linked to the ${company.name} workspace. Check your workspace link or contact your administrator.`,
-        code: 'CROSS_ORG_ACCESS_DENIED'
-      });
+      const memCheck = await pool.query(
+        'SELECT * FROM public.auth_verify_workspace_membership($1::uuid, $2::uuid)',
+        [user.id, company.id]
+      );
+      if (memCheck.rows.length === 0) {
+        return res.status(403).json({
+          error: `Your account is not linked to the ${company.name} workspace. Check your workspace link or contact your administrator.`,
+          code: 'CROSS_ORG_ACCESS_DENIED'
+        });
+      }
+      effectiveRole = memCheck.rows[0].role;
     }
 
     if (user.status !== 'active') {
@@ -3116,82 +3216,82 @@ app.post(['/api/auth/workspace-login', '/v1/auth/workspace-login'], async (req, 
       await redisClient.del(rateLimitKey);
     } catch (e) {}
 
-    // 5. Fetch permissions
-    const permRes = await pool.query(`
-      SELECT p.action 
-      FROM permissions p
-      JOIN role_permissions rp ON p.id = rp.permission_id
-      JOIN user_roles ur ON rp.role_id = ur.role_id
-      WHERE ur.user_id = $1
-    `, [user.id]);
-    let permissions = permRes.rows.map(r => r.action);
-
-    if (permissions.length === 0 && user.role) {
-      const fallbackPermRes = await pool.query(`
-        SELECT p.action
+    return runWithTenantContext(company.id, async () => {
+      // 5. Fetch permissions
+      const permRes = await pool.query(`
+        SELECT p.action 
         FROM permissions p
         JOIN role_permissions rp ON p.id = rp.permission_id
-        JOIN roles r ON rp.role_id = r.id
-        WHERE LOWER(r.name) = LOWER($1) AND (r.company_id = $2 OR r.company_id IS NULL)
-      `, [user.role, company.id]);
-      permissions = fallbackPermRes.rows.map(r => r.action);
-    }
+        JOIN user_roles ur ON rp.role_id = ur.role_id
+        WHERE ur.user_id = $1
+      `, [user.id]);
+      let permissions = permRes.rows.map(r => r.action);
 
-    if ((user.role || '').toLowerCase() === 'owner' || (user.role || '').toLowerCase() === 'superadmin') {
-      if (!permissions.includes('*')) permissions.unshift('*');
-    }
+      if (permissions.length === 0 && effectiveRole) {
+        const fallbackPermRes = await pool.query(`
+          SELECT p.action
+          FROM permissions p
+          JOIN role_permissions rp ON p.id = rp.permission_id
+          JOIN roles r ON rp.role_id = r.id
+          WHERE LOWER(r.name) = LOWER($1) AND (r.company_id = $2 OR r.company_id IS NULL)
+        `, [effectiveRole, company.id]);
+        permissions = fallbackPermRes.rows.map(r => r.action);
+      }
 
-    // 6. Create Session
-    const sessionId = uuidv4();
-    const deviceInfo = { userAgent: req.headers['user-agent'] };
-    const ipAddress = req.ip || req.headers['x-forwarded-for'] || '127.0.0.1';
-    const refreshToken = crypto.randomBytes(40).toString('hex');
-    const refreshExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      if ((effectiveRole || '').toLowerCase() === 'owner') {
+        if (!permissions.includes('*')) permissions.unshift('*');
+      }
 
-    await pool.query(
-      `INSERT INTO sessions (id, user_id, company_id, device_info, ip_address, expires_at, refresh_token)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [sessionId, user.id, user.company_id, deviceInfo, ipAddress, refreshExpiresAt.toISOString(), refreshToken]
-    );
+      // 6. Create Session with SHA-256 refresh_token_hash + family_id
+      const sessionId = uuidv4();
+      const deviceInfo = { userAgent: req.headers['user-agent'], authSource: 'workspace_login' };
+      const ipAddress = req.ip || req.headers['x-forwarded-for'] || '127.0.0.1';
+      const refreshToken = crypto.randomBytes(40).toString('hex');
+      const refreshTokenHash = sha256Hex(refreshToken);
+      const refreshExpiresAt = new Date(Date.now() + REFRESH_TOKEN_DAYS * 24 * 60 * 60 * 1000);
 
-    // 7. Sign RS256 JWT
-    const token = jwt.sign(
-      {
+      await pool.query(
+        `INSERT INTO sessions (id, user_id, company_id, device_info, ip_address, expires_at, refresh_token_hash, family_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [sessionId, user.id, company.id, deviceInfo, ipAddress, refreshExpiresAt.toISOString(), refreshTokenHash, sessionId]
+      );
+
+      // 7. Sign canonical RS256 JWT (kid + aud='markova-tenant' + 15m TTL + pver)
+      const token = signTenantJwt({
         userId: user.id,
-        companyId: user.company_id,
-        companySlug: company.slug,
-        name: user.name,
-        role: user.role,
-        sessionId,
-        permissions,
-        subscriptionPlan: company.plan || 'starter'
-      },
-      PRIVATE_KEY,
-      { algorithm: 'RS256', expiresIn: '1h' }
-    );
-
-    // 8. Audit Log
-    await pool.query(
-      `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id) 
-       VALUES ($1, $2, $3, $4, $5)`,
-      [user.company_id, user.id, 'WORKSPACE_LOGIN', 'user', user.id]
-    );
-
-    res.json({
-      success: true,
-      token,
-      refreshToken,
-      user: {
-        id: user.id,
-        company_id: user.company_id,
-        company_name: company.name,
-        company_slug: company.slug,
-        company_logo: company.logo_url,
-        name: user.name,
         email: user.email,
-        role: user.role
-      },
-      permissions
+        companyId: company.id,
+        name: user.name,
+        role: effectiveRole,
+        sessionId,
+        pver: user.permissions_version || 1,
+        permissions,
+        subscriptionPlan: company.plan || 'starter',
+      });
+
+      // 8. Audit Log
+      await pool.query(
+        `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id) 
+         VALUES ($1, $2, $3, $4, $5)`,
+        [company.id, user.id, 'WORKSPACE_LOGIN', 'user', user.id]
+      );
+
+      return res.json({
+        success: true,
+        token,
+        refreshToken,
+        user: {
+          id: user.id,
+          company_id: company.id,
+          company_name: company.name,
+          company_slug: company.slug,
+          company_logo: company.logo_url,
+          name: user.name,
+          email: user.email,
+          role: effectiveRole
+        },
+        permissions
+      });
     });
   } catch (error) {
     console.error('Workspace Login Error:', error);
@@ -3292,7 +3392,11 @@ app.get('/health', (req, res) => {
   res.json({ status: 'OK', service: 'auth-service' });
 });
 
-app.listen(PORT, () => {
-  console.log(`🚀 Auth Service listening on port ${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`🚀 Auth Service listening on port ${PORT}`);
+  });
+}
+
+module.exports = { app, provisionOrResolveSupabaseUser };
 

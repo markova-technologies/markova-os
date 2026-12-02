@@ -67,6 +67,7 @@ const ROUTE_PERMISSION_MAP: Array<{ pattern: RegExp; method?: string; permission
 
   // API Keys
   { pattern: /^\/v1\/(tenant\/)?keys(\/.*)?$/, method: 'POST', permission: 'keys:create' },
+  { pattern: /^\/v1\/(tenant\/)?keys(\/.*)?$/, method: 'PATCH', permission: 'keys:delete' },
   { pattern: /^\/v1\/(tenant\/)?keys(\/.*)?$/, method: 'DELETE', permission: 'keys:delete' },
   { pattern: /^\/v1\/(tenant\/)?keys(\/.*)?$/, method: 'GET', permission: 'keys:read' },
 
@@ -99,16 +100,16 @@ const ROUTE_PERMISSION_MAP: Array<{ pattern: RegExp; method?: string; permission
  * Normalizes legacy `/api/*` paths to their canonical `/v1/*` equivalents so
  * `ROUTE_PERMISSION_MAP` enforces identical default-deny RBAC on both prefixes (RT-01).
  */
-function normalizePathForRbac(rawPath: string): string | null {
-  if (rawPath.startsWith('/v1/')) return rawPath;
-  if (!rawPath.startsWith('/api/')) return rawPath;
-
-  // Internal-only endpoint: NEVER callable externally via api-gateway
-  if (/^\/api\/tenant\/keys\/verify(\/.*)?$/i.test(rawPath)) {
+function normalizePathForRbac(cleanLowerPath: string): string | null {
+  // Internal-only endpoint: NEVER callable externally under any prefix (/v1 or /api) (RT-01 / SH-02)
+  if (/^\/(v1|api)(\/tenant)?\/keys\/verify(\/.*)?$/i.test(cleanLowerPath)) {
     return null;
   }
 
-  return rawPath
+  if (cleanLowerPath.startsWith('/v1/')) return cleanLowerPath;
+  if (!cleanLowerPath.startsWith('/api/')) return cleanLowerPath;
+
+  return cleanLowerPath
     .replace(/^\/api\/builder(\/|$)/, '/v1$1')
     .replace(/^\/api\/tenant(\/|$)/, '/v1$1')
     .replace(/^\/api\/auth\/users(\/|$)/, '/v1/users$1')
@@ -226,7 +227,9 @@ export class AuthMiddleware implements NestMiddleware {
   }
 
   async use(req: Request, res: Response, next: NextFunction) {
-    const path = req.path;
+    // Canonicalize multi-slashes and case so case-insensitive NestJS/Express routes cannot bypass gates (SH-01)
+    const path = (req.path || '/').replace(/\/{2,}/g, '/');
+    const lowerPath = path.toLowerCase();
 
     const requestId = (req.headers['x-request-id'] as string) || uuidv4();
     req.headers['x-request-id'] = requestId;
@@ -246,13 +249,13 @@ export class AuthMiddleware implements NestMiddleware {
     delete req.headers['x-session-id'];
     delete req.headers['x-impersonator-id'];
 
-    // Platform Admin Perimeter Check (F-01 + F-07): applies to BOTH /v1/admin/* AND /v1/auth/admin/*
-    const isAdminLoginPath = /^\/(v1|api)\/auth\/admin\/login$/.test(path);
+    // Platform Admin Perimeter Check (F-01 + F-07 + SH-01): case-insensitive on BOTH /v1/admin/* AND /api/admin/*
+    const isAdminLoginPath = /^\/(v1|api)\/auth\/admin\/login\/?$/.test(lowerPath);
     const isAdminProtectedPath =
-      path.startsWith('/v1/admin') ||
-      path.startsWith('/api/admin') ||
-      path.startsWith('/v1/auth/admin') ||
-      path.startsWith('/api/auth/admin');
+      lowerPath.startsWith('/v1/admin') ||
+      lowerPath.startsWith('/api/admin') ||
+      lowerPath.startsWith('/v1/auth/admin') ||
+      lowerPath.startsWith('/api/auth/admin');
 
     if (isAdminProtectedPath) {
       const cfResult = await verifyCloudflareAccessAssertion(
@@ -312,8 +315,8 @@ export class AuthMiddleware implements NestMiddleware {
     // Note: /v1/users/accept-invite supports optional authenticated acceptance (F-02):
     // If an Authorization header is present, we verify it below; if absent (brand-new user),
     // auth-service strictly blocks acceptance if the email already exists in public.users!
-    const isAcceptInvitePath = /^\/(v1|api\/auth)\/users\/accept-invite$/.test(path);
-    if (publicPaths.some((regex) => regex.test(path))) {
+    const isAcceptInvitePath = /^\/(v1|api\/auth)\/users\/accept-invite\/?$/.test(lowerPath);
+    if (publicPaths.some((regex) => regex.test(lowerPath))) {
       return next();
     }
     if (isAcceptInvitePath && !req.headers['authorization']) {
@@ -530,28 +533,29 @@ export class AuthMiddleware implements NestMiddleware {
     if (tenantContext.impersonatorId) req.headers['x-impersonator-id'] = tenantContext.impersonatorId;
     req.headers['x-markova-env'] = tenantContext.environment || 'test';
 
-    // Sandbox guard: test-call is sandbox-only
+    // 6. Default-Deny Route Allowlist & RBAC Enforcement on BOTH /v1/* and legacy /api/* (P0-SEC-009 / RT-01 / SH-01 / SH-02)
+    // Quarantined, internal-only, or unmapped routes are denied with 403 for ALL tenant callers (including owner & API keys).
+    const userRole = (tenantContext.role || '').toLowerCase();
+    const isOwner = userRole === 'owner' || tenantContext.permissions?.includes('*');
+    const normalizedRbacPath = normalizePathForRbac(lowerPath);
+
+    if (!isAdminProtectedPath && !normalizedRbacPath) {
+      return res.status(HttpStatus.FORBIDDEN).json({
+        error: 'Access Denied: Internal endpoint is not externally accessible',
+        requestId,
+      });
+    }
+
+    // Sandbox guard: test-call is sandbox-only across BOTH /v1/* and /api/* (SH-01)
     const env = tenantContext.environment || 'test';
-    if (/^\/v1\/agents\/[^/]+\/test-call$/.test(path) && env === 'live') {
+    if (normalizedRbacPath && /^\/v1\/agents\/[^/]+\/test-call\/?$/.test(normalizedRbacPath) && env === 'live') {
       return res.status(HttpStatus.FORBIDDEN).json({
         error: 'test-call is sandbox-only. Use a mk_test_ API key.',
         requestId,
       });
     }
 
-    // 6. Default-Deny Route Allowlist & RBAC Enforcement on BOTH /v1/* and legacy /api/* (P0-SEC-009 / RT-01 / SEC-TC-27)
-    // Quarantined, internal-only, or unmapped routes are denied with 403 for ALL tenant callers (including owner & API keys).
-    const userRole = (tenantContext.role || '').toLowerCase();
-    const isOwner = userRole === 'owner' || tenantContext.permissions?.includes('*');
-
-    if (!isAdminProtectedPath && (path.startsWith('/v1/') || path.startsWith('/api/'))) {
-      const normalizedRbacPath = normalizePathForRbac(path);
-      if (!normalizedRbacPath) {
-        return res.status(HttpStatus.FORBIDDEN).json({
-          error: 'Access Denied: Internal endpoint is not externally accessible',
-          requestId,
-        });
-      }
+    if (!isAdminProtectedPath && normalizedRbacPath && (lowerPath.startsWith('/v1/') || lowerPath.startsWith('/api/'))) {
 
       const match = ROUTE_PERMISSION_MAP.find((m) => {
         const matchesPath = m.pattern.test(normalizedRbacPath);

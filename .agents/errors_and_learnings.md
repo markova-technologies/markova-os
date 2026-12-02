@@ -4,6 +4,24 @@ This document serves as a persistent memory of my past mistakes, bugs, and perfo
 
 ## Log Entries
 
+### [2026-12-02] Stage 2.1 Forensic Audit Delta Remediations (`SH-01`..`SH-03` & `BUG-01`..`BUG-03`)
+- **Error/Problem:**
+  1. **Gateway Case-Sensitivity & Multi-Slash Bypass (`SH-01`):** NestJS/Express routers match paths case-insensitively (`caseSensitive: false`) and collapse repeated slashes, while `AuthMiddleware` checked raw `req.path` with case-sensitive `.startsWith('/v1/') || .startsWith('/api/')` and `.startsWith('/v1/admin')` — allowing `/API/tools`, `/V1/agents/:id`, `//api/tools`, `/V1/admin/companies`, and `/api/agents/:id/test-call` to skip RBAC, Cloudflare ZTNA, or the `live` sandbox guard.
+  2. **External `/v1/keys/verify` Exposure & Broken `PATCH` Key Revocation (`SH-02`):** `AppController` still exposed `@All('v1/keys/verify')`, while `ROUTE_PERMISSION_MAP` lacked a `PATCH` rule for `PATCH /v1/keys/:id/revoke` (`403` even for `owner`).
+  3. **Orchestrator `/ws/flow-monitor`, `voice-preview` & `DOMESTIC_ALLOWED_PROVIDERS` (`SH-03`):** `/ws/flow-monitor/{company_id}` still verified legacy `HS256` `SUPABASE_JWT_SECRET` without Valkey revocation; `preview_voice` lacked `(agent_id, company_id)` DB ownership (`404`) and `DATA_RESIDENCY_MODE` checks; `DOMESTIC_ALLOWED_PROVIDERS` mistakenly included cloud `edge`/`edge_tts` (contradicting `docs/insa/data_residency.md`).
+  4. **Pre-Tenant & Multi-Org `FORCE RLS` Failures (`BUG-01`, `BUG-02`, `BUG-03`):**
+     - `POST /v1/auth/exchange-supabase` queried `users` & inserted `companies`/`users`/`sessions` without `auth_lookup_user_by_email` or `runWithTenantContext` (100% failure in `AUTH_MODE=hybrid` under `markova_app` `FORCE RLS`).
+     - `GET /v1/workspace/:slug`, `POST /v1/auth/workspace-login` (also referenced non-existent `sessions.refresh_token` column & raw `jwt.sign` without `kid`/`aud`), `POST /v1/auth/switch-workspace` (attempted cross-tenant `UPDATE users SET company_id` violating `FORCE RLS` `USING + WITH CHECK`), and `GET /v1/users/me` for switched multi-org sessions failed under `FORCE RLS`.
+     - `GET /api/admin/agents` and `GET /api/admin/clients` in `tenant-service` ran raw cross-tenant `SELECT`s returning `[]` under `markova_app` `FORCE RLS`.
+- **How it Happened:**
+  - Middleware security checks were written against lowercase `req.path` without canonicalizing case/slashes; `Profile B` ran `AUTH_MODE=local`, leaving `exchange-supabase`, `workspace-login`, `switch-workspace`, and `/api/admin/{agents,clients}` unexercised under `markova_app` `FORCE RLS` until the Turn 97 forensic audit.
+- **Lesson Learned & Remediations Applied:**
+  1. Canonicalized `path = (req.path || '/').replace(/\/{2,}/g, '/')` and `lowerPath = path.toLowerCase()` at entry to `AuthMiddleware.use`, removed `@All('v1/keys/verify')`, added `PATCH` -> `keys:delete`, and forwarded `x-service-auth` in `proxy.util.ts`.
+  2. Added 4 narrow `SECURITY DEFINER` (`SET search_path = public, pg_temp`) RPCs in `025_activate_force_rls.sql`: `auth_lookup_company_by_slug`, `auth_verify_workspace_membership`, `platform_admin_list_agents`, and `platform_admin_list_clients`.
+  3. Refactored `exchange-supabase` (`provisionOrResolveSupabaseUser`), `workspace/:slug`, `workspace-login` (`refresh_token_hash` + `signTenantJwt`), `switch-workspace` (Valkey `MGET` + zero `users.company_id` mutation), and `/v1/users/me` multi-org fallback cleanly under `FORCE RLS`; wired `platform_admin_list_agents/clients` in `tenant-service`.
+  4. Upgraded `/ws/flow-monitor/{company_id}` to cached `RS256` JWKS + Valkey `MGET` revocation, removed `edge`/`edge_tts` from `DOMESTIC_ALLOWED_PROVIDERS`, and enforced `(agent_id, company_id)` ownership + `DATA_RESIDENCY_MODE` in `preview_voice`.
+  5. Verified **26/26 live isolated Docker `Profile B` gates passing (`12/12` `SEC-TC-01..31` + `14/14` `ADV-01..14`, `exit 0`)**.
+
 ### [2026-12-02] Stage 2 Adversarial Red-Team Remediations (`RT-01`..`RT-10`) & Pre-INSA Mock Certification
 - **Error/Problem:**
   1. **Gateway Legacy `/api/*` RBAC Bypass (`RT-01`):** `ROUTE_PERMISSION_MAP` in `services/api-gateway/src/auth.middleware.ts` only checked `path.startsWith('/v1/')`, leaving proxied `/api/builder/*`, `/api/tools/*`, `/api/knowledge/*`, and `/api/tenant/*` (plus internal `/api/tenant/keys/verify`) unguarded against read-only `viewer` callers.

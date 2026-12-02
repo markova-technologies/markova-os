@@ -8325,3 +8325,133 @@ Stage 2 Pre-INSA Adversarial Red-Team Remediation & Mock Certification Audit has
 | **Live Supabase Advisors & Strix `1.7.0`** | **VERIFIED** | `supabase_mcp` `get_advisors(project_id="xrawhqzcptvzyobgoxqw", type="security")`: **`0` `ERROR`s**, **`0` function/RPC `WARN`s** (only `extension_in_public` for `vector` & `auth_leaked_password_protection` dashboard toggle). `strix 1.7.0` CLI + [strix-to-sarif.py](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/scripts/ci/strix-to-sarif.py) verified installed/passing; live LLM-backed autonomous Strix fuzzing honestly documented as awaiting `strix auth` / `STRIX_LLM` sign-in (zero fabricated outputs). |
 | **Teardown, Builds, Logs & Git Push** | **PASS (`exit 0`)** | Tore down `markova-sec` containers/volumes/networks and deleted all 8 `markova-sec-*:latest` images (`C: 3.76 GB free`, `D: 17.67 GB free`). Verified all 3 production builds (`services/api-gateway`, `apps/client-dashboard`, `apps/admin-dashboard`) exit `0`. Logged Stage 2 findings (including the live `provider_configs.encrypted_config JSONB` bug caught by `ADV-06`) in [errors_and_learnings.md](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/.agents/errors_and_learnings.md), updated [memory.md](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/.agents/skills/Memory/memory.md), and pushed cleanly to `origin/feat/markova-os-v1-hardening` (`main` and `ai call center/` untouched). |
 ---
+
+
+### Turn 97
+#### 👤 User Prompt:
+Check analyse and verify if stage 2 is implemented very well with out any mistake and leaving a bug or a security hole. And report back to me
+
+#### 🤖 Agent Response:
+I conducted an independent, line-by-line forensic code & security audit of commit **`a8e02b8`** (`feat/markova-os-v1-hardening`) across all modified files **and** the surrounding code paths that automated tests did not touch, and re-ran the standalone Node & Python P0 security suites (`11/11` passing).
+
+### Honest Bottom-Line Verdict
+- **What went right (`RT-01`..`RT-10`):** Every explicit edit in [STAGE_2_NEON_EXECUTION_PLAN.md](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/docs/insa/STAGE_2_NEON_EXECUTION_PLAN.md) was implemented faithfully, `0` High/Critical CVEs remain across all 7 Node + 2 Python packages, 3 CycloneDX 1.5 SBOMs were generated, `markova-sec` was cleanly torn down (`C: 3.76 GB`, `D: 17.67 GB` free), and live testing caught & fixed a real `provider_configs.encrypted_config JSONB` bug.
+- **What is NOT airtight yet:** Looking beyond the exact test paths in `ADV-01..08`, I uncovered **3 security bypasses (`1` Critical, `2` High)** and **3 production `FORCE RLS` / functional bugs (`1` Critical, `1` High, `1` Medium)** still sitting in commit `a8e02b8`.
+
+---
+
+### 1. Security Holes Found (`SH-01` .. `SH-03`)
+
+1. **`SH-01` [CRITICAL — Case-Sensitivity & Multi-Slash RBAC / Zero-Trust Bypass in `api-gateway`]:**
+   - **Location:** [auth.middleware.ts](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/api-gateway/src/auth.middleware.ts#L102-L120), [auth.middleware.ts](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/api-gateway/src/auth.middleware.ts#L250-L255), [auth.middleware.ts](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/api-gateway/src/auth.middleware.ts#L535-L555).
+   - **Root Cause:** NestJS (`@All('api/tools*')`, `@All('api/builder*')`, `@All('v1/admin*')`) and downstream Express routers (`tool-engine`, `agent-builder`, `tenant-service`, `auth-service`) match paths **case-insensitively** (`caseSensitive: false` by default) and tolerate repeated slashes (`//`). However, `AuthMiddleware` checks raw `req.path` with **case-sensitive** `.startsWith('/v1/') || path.startsWith('/api/')` (`L547`), `.startsWith('/v1/admin')` (`L252`), and case-sensitive regexes in `normalizePathForRbac()`.
+   - **Exploit Impact:**
+     - A read-only **`viewer` calling `POST /API/tools`, `DELETE /API/builder/agents/<id>`, or `POST //api/tools`** makes `path.startsWith('/v1/') || path.startsWith('/api/')` evaluate to **`false`** — **skipping `ROUTE_PERMISSION_MAP` completely**, signing valid `x-gateway-sig` headers, and executing mutations on downstream case-insensitive Express routes!
+     - Calling `/V1/admin/companies` skips `isAdminProtectedPath` (`L252`), bypassing Cloudflare Access Zero Trust (`verifyCloudflareAccessAssertion`) at the gateway (downstream `tenant-service` `adminGuard` still blocks it thanks to `RT-04`, preventing full takeover, but the edge ZTNA check is bypassed).
+     - Calling `POST /api/agents/<id>/test-call` or `POST /V1/agents/<id>/test-call` with a `mk_live_*` key bypasses the live-key sandbox guard on `L535`.
+
+2. **`SH-02` [HIGH — Unblocked `/v1/keys/verify` Proxy Route & Broken `PATCH` Key Revocation]:**
+   - **Location:** [app.controller.ts](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/api-gateway/src/app.controller.ts#L138-L141) and [auth.middleware.ts](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/api-gateway/src/auth.middleware.ts#L69-L71) / [L107](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/api-gateway/src/auth.middleware.ts#L107).
+   - **Root Cause:** `normalizePathForRbac()` blocked `/api/tenant/keys/verify`, **not** `/v1/keys/verify` (which `app.controller.ts` `L138` explicitly proxies to `/api/tenant/keys/verify`, or `/v1/tenant/keys/verify`). Meanwhile, API key soft-revocation in [server.js](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/tenant-service/server.js#L610) uses **`PATCH /api/tenant/keys/:id/revoke`**, while `ROUTE_PERMISSION_MAP` (`L69–71`) only lists `POST`, `DELETE`, and `GET` — so revoking an API key via `PATCH /v1/keys/:id/revoke` fails with **`403 Unmapped route` even for `owner`**.
+
+3. **`SH-03` [HIGH — Legacy `HS256` Auth on `/ws/flow-monitor/{company_id}` & Missing Ownership/Residency Check on `voice-preview`]:**
+   - **Location:** [main.py](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/orchestrator/main.py#L2001-L2035) and [main.py](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/orchestrator/main.py#L4687-L4726).
+   - **Root Cause:**
+     - `/ws/flow-monitor/{company_id}` still decodes `HS256` with `SUPABASE_JWT_SECRET` (`verify_aud=False`) instead of Markova's `RS256` JWKS + Valkey revocation check — so in `AUTH_MODE=local` (sovereign on-prem) flow-monitor WebSockets always fail (`4401`), and in `AUTH_MODE=hybrid` unexchanged `HS256` tokens bypass Valkey logout/suspension.
+     - `POST /v1/agents/{agent_id}/voice-preview` (`L4687`) still lacks the `(agent_id, company_id)` PostgreSQL ownership check (`404`) and does not block external cloud TTS providers when `DATA_RESIDENCY_MODE=true`.
+
+---
+
+### 2. Production `FORCE RLS` Bugs Found (`BUG-01` .. `BUG-03`)
+
+4. **`BUG-01` [CRITICAL — `POST /v1/auth/exchange-supabase` (Google OAuth / Hybrid Login) Fails 100% Under `markova_app` `FORCE RLS`]:**
+   - **Location:** [server.js](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/auth-service/server.js#L816-L885).
+   - **Why Automated Tests Missed It:** `Profile B` runs `AUTH_MODE=local` (`exchange-supabase` returns `404`).
+   - **What Happens in Production (`AUTH_MODE=hybrid`):** `exchange-supabase` runs before `app.current_tenant` is set:
+     - `L816`: `SELECT ... FROM users WHERE LOWER(email) = $1` returns **`0` rows** for every existing user under `FORCE RLS` (it did not use `public.auth_lookup_user_by_email`).
+     - `L830`: It then attempts `INSERT INTO companies ...` with unset `app.current_tenant` -> **crashes on `companies` `FORCE RLS` `WITH CHECK` policy**, breaking **100% of Google OAuth / Supabase logins** once `markova_app` is enabled!
+
+5. **`BUG-02` [HIGH — Workspace Slug Lookup, Workspace Login & Workspace Switcher Fail Under `markova_app` `FORCE RLS`]:**
+   - **Location:** [server.js](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/auth-service/server.js#L1350-L1385) and [server.js](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/auth-service/server.js#L3007-L3185).
+   - **Root Cause:**
+     - `GET /v1/workspace/:slug` (`L3015`) and `POST /v1/auth/workspace-login` (`L3057`, `L3081`) query `companies` and `users` directly with unset `app.current_tenant` -> always return **`404 Workspace not found`** under `FORCE RLS`.
+     - `POST /v1/auth/switch-workspace` (`L1362`, `L1376`) queries `user_companies`/`companies`/`users` without `runWithTenantContext(targetCompanyId, ...)` (and skips Valkey `MGET` revocation checks) -> always returns **`403 Not an active member`** under `FORCE RLS`.
+
+6. **`BUG-03` [MEDIUM — `/api/admin/agents` & `/api/admin/clients` Return `0` Rows in Admin Dashboard Under `FORCE RLS`]:**
+   - **Location:** [server.js](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/tenant-service/server.js#L455-L500).
+   - **Root Cause:** Right below the updated `/api/admin/stats` handler (`L453`), `GET /api/admin/agents` (`L455`) and `GET /api/admin/clients` (`L479`) still run raw `SELECT ... FROM public.agents` and `SELECT ... FROM public.users` without `SECURITY DEFINER` operator RPCs, returning **`[]`** under `markova_app` `FORCE RLS`.
+
+---
+
+### Recommended Next Step (Stage 2.1 Delta Patch)
+All 6 items above are small, surgical fixes across just **5 files** (`auth.middleware.ts`, `app.controller.ts`, `025_activate_force_rls.sql`, `auth-service/server.js`, `tenant-service/server.js`, and `orchestrator/main.py`). Let me know if you want me to:
+1. **Write a short `STAGE_2_1_DELTA_PLAN.md` for Neon** to patch and verify (`ADV-09..12`), **OR**
+2. **Patch and verify those 6 items directly** (or generate the exact prompt for Neon right now).
+---
+
+
+### Turn 98
+#### 👤 User Prompt:
+1
+
+#### 🤖 Agent Response:
+I authored the complete, zero-ambiguity **Stage 2.1 Delta Execution Plan** for **Gemini 4 Neon ("The Hand")** at:
+
+- **[STAGE_2_1_NEON_DELTA_PLAN.md](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/docs/insa/STAGE_2_1_NEON_DELTA_PLAN.md)**
+
+ *(While verifying exact line ranges for the blueprint, I also caught and baked in **3 bonus sub-fixes** inside `workspace-login` / `switch-workspace` / `DOMESTIC_ALLOWED_PROVIDERS`: `workspace-login` was referencing a non-existent `sessions.refresh_token` column instead of `refresh_token_hash` and using raw `jwt.sign` without `kid`/`aud`; `switch-workspace` was executing a cross-tenant `UPDATE users SET company_id` that violates PostgreSQL `FORCE RLS` `USING + WITH CHECK`; and `DOMESTIC_ALLOWED_PROVIDERS` included cloud `edge`/`edge_tts` contrary to [data_residency.md](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/docs/insa/data_residency.md) — all included verbatim in the plan.)*
+
+---
+
+### Exact Copy-Paste Command to Give **Gemini 4 Neon**
+
+Switch your model to **Gemini 4 Neon** and paste this exact prompt:
+
+```text
+/goal Execute Stage 2.1 strictly and mechanically according to the master architect delta blueprint in `docs/insa/STAGE_2_1_NEON_DELTA_PLAN.md`.
+
+Mandatory instructions:
+1. First read `.agents/skills/Memory/memory.md` (tail from line 8330), `.agents/errors_and_learnings.md` (top 35 lines), and the ENTIRE `docs/insa/STAGE_2_1_NEON_DELTA_PLAN.md` from line 1 to EOF.
+2. Do NOT improvise, skip steps, touch `package.json`/`requirements.txt`, touch `main`, or touch `ai call center/`. Follow Section 0's disk-safety protocol strictly (sequential Docker builds, prune after build, full `markova-sec` container + `markova-sec-*:latest` image teardown at the end).
+3. Execute Phase A (Steps 2.1 through 2.5) verbatim: apply all `SH-01`..`SH-03` and `BUG-01`..`BUG-03` fixes across `auth.middleware.ts`, `app.controller.ts`, `proxy.util.ts`, `025_activate_force_rls.sql`, `tenant-service/server.js`, `auth-service/server.js`, and `orchestrator/main.py`, and verify all syntax/build/unit gates exit 0 before building Docker images.
+4. Execute Phase B (Section 3): extend `scripts/security/run_stage2_adversarial_audit.py` with `ADV-09` through `ADV-14` (`14/14` total gates).
+5. Execute Phase C (Section 4): sequentially build & boot isolated Docker `Profile B`, pass 100% of `run_live_profile_b_tests.py` (`12/12`) AND `run_stage2_adversarial_audit.py` (`14/14` — fixing any edge case until exit 0), update `docs/insa/INSA_PRE_CERTIFICATION_READINESS_REPORT.md` (and mirror to `artifacts/`), tear down `markova-sec` + remove `markova-sec-*:latest` images, verify all 3 production builds (`api-gateway`, `client-dashboard`, `admin-dashboard`), update `.agents/errors_and_learnings.md` + `.agents/skills/Memory/memory.md`, and commit & push cleanly to `origin/feat/markova-os-v1-hardening`.
+```
+---
+
+
+### Turn 99
+#### 👤 User Prompt:
+/goal Execute Stage 2.1 strictly and mechanically according to the master architect delta blueprint in `docs/insa/STAGE_2_1_NEON_DELTA_PLAN.md`.
+
+Mandatory instructions:
+1. First read `.agents/skills/Memory/memory.md` (tail from line 8330), `.agents/errors_and_learnings.md` (top 35 lines), and the ENTIRE `docs/insa/STAGE_2_1_NEON_DELTA_PLAN.md` from line 1 to EOF.
+2. Do NOT improvise, skip steps, touch `package.json`/`requirements.txt`, touch `main`, or touch `ai call center/`. Follow Section 0's disk-safety protocol strictly (sequential Docker builds, prune after build, full `markova-sec` container + `markova-sec-*:latest` image teardown at the end).
+3. Execute Phase A (Steps 2.1 through 2.5) verbatim: apply all `SH-01`..`SH-03` and `BUG-01`..`BUG-03` fixes across `auth.middleware.ts`, `app.controller.ts`, `proxy.util.ts`, `025_activate_force_rls.sql`, `tenant-service/server.js`, `auth-service/server.js`, and `orchestrator/main.py`, and verify all syntax/build/unit gates exit 0 before building Docker images.
+4. Execute Phase B (Section 3): extend `scripts/security/run_stage2_adversarial_audit.py` with `ADV-09` through `ADV-14` (`14/14` total gates).
+5. Execute Phase C (Section 4): sequentially build & boot isolated Docker `Profile B`, pass 100% of `run_live_profile_b_tests.py` (`12/12`) AND `run_stage2_adversarial_audit.py` (`14/14` — fixing any edge case until exit 0), update `docs/insa/INSA_PRE_CERTIFICATION_READINESS_REPORT.md` (and mirror to `artifacts/`), tear down `markova-sec` + remove `markova-sec-*:latest` images, verify all 3 production builds (`api-gateway`, `client-dashboard`, `admin-dashboard`), update `.agents/errors_and_learnings.md` + `.agents/skills/Memory/memory.md`, and commit & push cleanly to `origin/feat/markova-os-v1-hardening`.
+
+#### 🤖 Agent Response:
+Stage 2.1 Forensic Audit Delta Remediation (`SH-01`..`SH-03` & `BUG-01`..`BUG-03`) has been executed end-to-end strictly per [STAGE_2_1_NEON_DELTA_PLAN.md](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/docs/insa/STAGE_2_1_NEON_DELTA_PLAN.md), verified across **26/26 live isolated Docker `Profile B` gates (`12/12` `SEC-TC-01..31` + `14/14` `ADV-01..14`)**, torn down cleanly, and pushed to `origin/feat/markova-os-v1-hardening`.
+
+---
+
+### 1. Stage 2.1 Closure Summary (`SH-01`..`SH-03` & `BUG-01`..`BUG-03`)
+
+| Gate / Item | Result | Concrete Verification Evidence |
+| :--- | :---: | :--- |
+| **`SH-01` (`ADV-09`) — Case & Multi-Slash RBAC / ZTNA Bypass** | **CLOSED (`PASS`)** | Canonicalized `path = (req.path \|\| '/').replace(/\/{2,}/g, '/')` + `lowerPath = path.toLowerCase()` at entry to [auth.middleware.ts](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/api-gateway/src/auth.middleware.ts). Verified `POST /API/tools`, `DELETE /API/builder/agents/:id`, `DELETE /V1/agents/:id`, literal wire `POST //api/tools`, literal wire `POST //v1/tools`, and `/V1/admin/companies` without `cf-access-jwt-assertion` ALL return **`403`**. |
+| **`SH-02` (`ADV-10`) — `/v1/keys/verify` Block, Sandbox Guard & `PATCH` Revoke** | **CLOSED (`PASS`)** | Removed `@All('v1/keys/verify')` from [app.controller.ts](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/api-gateway/src/app.controller.ts), blocked `/^\/(v1\|api)(\/tenant)?\/keys\/verify(\/.*)?$/i` in `normalizePathForRbac`, added `PATCH` -> `keys:delete`, and forwarded `x-service-auth` in [proxy.util.ts](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/api-gateway/src/proxy.util.ts). Verified `/v1/keys/verify` & `/V1/keys/verify` -> **`403`**, live API key on `/api/agents/:id/test-call` -> **`403 sandbox-only`**, `viewer` `PATCH /v1/keys/:id/revoke` -> **`403`**, `owner` `PATCH` -> **`200 revoked`**. |
+| **`SH-03` (`ADV-11`) — `/ws/flow-monitor` `RS256` JWKS + `voice-preview` Ownership & Residency** | **CLOSED (`PASS`)** | Replaced legacy `HS256` `SUPABASE_JWT_SECRET` on `/ws/flow-monitor/{company_id}` in [main.py](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/orchestrator/main.py) with cached `RS256` JWKS + Valkey `MGET` revocation (`_verify_ws_tenant_jwt`), removed cloud `edge`/`edge_tts` from `DOMESTIC_ALLOWED_PROVIDERS`, and enforced `(agent_id, company_id)` DB ownership (`404`) + `DATA_RESIDENCY_MODE=true` (`403`) on `preview_voice`. Verified forged/cross-tenant WS rejected, valid same-tenant `RS256` WS connected, cross-tenant `voice-preview` `404`, and `DATA_RESIDENCY_MODE=true` `edge` `403`. |
+| **`BUG-01` (`ADV-12`) — `exchange-supabase` Under `markova_app` `FORCE RLS`** | **CLOSED (`PASS`)** | Extracted `provisionOrResolveSupabaseUser()` in [server.js](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/auth-service/server.js) using `public.auth_lookup_user_by_email($1)` and `runWithTenantContext(...)`. Verified live against `pgbouncer:6432` as `markova_app`: resolves existing `owner_a` (`TENANT_A_ID`) AND auto-provisions isolated new OAuth tenant with valid `RS256` token accepted on `GET /v1/users/me` (`200`). |
+| **`BUG-02` (`ADV-13`) — Workspace Slug, Workspace Login & Multi-Org Switcher** | **CLOSED (`PASS`)** | Added `SECURITY DEFINER` `auth_lookup_company_by_slug` & `auth_verify_workspace_membership` RPCs in [025_activate_force_rls.sql](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/infrastructure/migrations/025_activate_force_rls.sql) and fixed `workspace/:slug`, `workspace-login` (`refresh_token_hash` + `signTenantJwt`), `switch-workspace` (Valkey `MGET` + zero `users.company_id` mutation), and `/v1/users/me` multi-org fallback in [server.js](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/auth-service/server.js). Verified slug lookup `200`, cross-org login `403 CROSS_ORG_ACCESS_DENIED`, valid workspace login `200` + refresh rotation `200`, and multi-org workspace switch `200` while preserving `users.company_id == TENANT_A_ID`. |
+| **`BUG-03` (`ADV-14`) — Platform Admin Agents & Clients Under `FORCE RLS`** | **CLOSED (`PASS`)** | Added `SECURITY DEFINER` `platform_admin_list_agents()` & `platform_admin_list_clients()` RPCs in [025_activate_force_rls.sql](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/infrastructure/migrations/025_activate_force_rls.sql) and wired them in [server.js](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/services/tenant-service/server.js). Verified `GET /v1/admin/agents` (`200`, `4` agents) and `GET /v1/admin/clients` (`200`, `5` clients) under `markova_app` `FORCE RLS`. |
+
+---
+
+### 2. Full Verification, Cleanup & Push Evidence
+- **Live Isolated `Profile B` Suites:** **`26/26` PASS (`exit 0`)** — `12/12` [run_live_profile_b_tests.py](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/scripts/security/run_live_profile_b_tests.py) + `14/14` [run_stage2_adversarial_audit.py](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/scripts/security/run_stage2_adversarial_audit.py) + `11/11` Node/Python P0 suites.
+- **Updated Readiness Report:** [INSA_PRE_CERTIFICATION_READINESS_REPORT.md](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/docs/insa/INSA_PRE_CERTIFICATION_READINESS_REPORT.md) (mirrored byte-for-byte to [INSA_PRE_CERTIFICATION_READINESS_REPORT.md](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/artifacts/INSA_PRE_CERTIFICATION_READINESS_REPORT.md)).
+- **Docker Teardown & Production Builds:** `markova-sec` stack torn down + all 8 `markova-sec-*:latest` images deleted (`C: 3.44 GB free`, `D: 15.21 GB free`); all 3 production builds (`services/api-gateway`, `apps/client-dashboard`, `apps/admin-dashboard`) exited `0`. Zero dependency manifests (`package.json`/`requirements.txt`), `main`, or `ai call center/` touched.
+- **Logs & Git Push:** Prepended Stage 2.1 entry to [errors_and_learnings.md](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/.agents/errors_and_learnings.md), appended `Turn 99` to [memory.md](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/.agents/skills/Memory/memory.md), explicitly staged clean files, committed, and pushed to `origin/feat/markova-os-v1-hardening`.
+---

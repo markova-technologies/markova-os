@@ -1998,46 +1998,95 @@ async def _process_stream_transcript(call_sid: str, transcript: str):
 # ROUTES
 # ─────────────────────────────────────────────────────────────────────────────
 
+_WS_JWKS_CACHE: Dict[str, Any] = {"keys": {}, "fetched_at": 0.0}
+
+
+async def _verify_ws_tenant_jwt(token: str) -> Dict[str, Any]:
+    import jwt as pyjwt
+    from jwt.algorithms import RSAAlgorithm
+
+    unverified_hdr = pyjwt.get_unverified_header(token)
+    if unverified_hdr.get("alg") != "RS256":
+        raise ValueError("RS256 token required")
+    kid = unverified_hdr.get("kid")
+
+    now = time.time()
+    keys_map: Dict[str, Any] = _WS_JWKS_CACHE["keys"]
+    if not keys_map or (kid and kid not in keys_map) or (now - _WS_JWKS_CACHE["fetched_at"] > 300):
+        jwks_uri = (
+            os.getenv("JWKS_URI")
+            or f"{os.getenv('AUTH_SERVICE_URL', 'http://auth-service:5001')}/v1/auth/.well-known/jwks.json"
+        )
+        async with httpx.AsyncClient(timeout=4.0) as hc:
+            resp = await hc.get(jwks_uri)
+            resp.raise_for_status()
+            jwks_data = resp.json()
+        new_map: Dict[str, Any] = {}
+        for jwk_item in jwks_data.get("keys", []):
+            if jwk_item.get("kty") == "RSA" and jwk_item.get("kid"):
+                new_map[jwk_item["kid"]] = RSAAlgorithm.from_jwk(json.dumps(jwk_item))
+        if new_map:
+            _WS_JWKS_CACHE["keys"] = new_map
+            _WS_JWKS_CACHE["fetched_at"] = now
+            keys_map = new_map
+
+    pub_key = keys_map.get(kid) if kid else (next(iter(keys_map.values())) if keys_map else None)
+    if not pub_key:
+        raise ValueError("Unable to resolve signing key from JWKS")
+
+    claims = pyjwt.decode(
+        token,
+        pub_key,
+        algorithms=["RS256"],
+        audience="markova-tenant",
+    )
+
+    sid = claims.get("sid") or claims.get("sessionId")
+    uid = claims.get("sub") or claims.get("userId")
+    token_pver = claims.get("pver")
+    if redis_client and not REDIS_DEGRADED and (sid or uid):
+        rev_new, rev_leg, susp, pver_str = await redis_client.mget([
+            f"revoked_sid:{sid}" if sid else "__noop_1__",
+            f"session_revoked:{sid}" if sid else "__noop_2__",
+            f"user_suspended:{uid}" if uid else "__noop_3__",
+            f"user_pver:{uid}" if uid else "__noop_4__",
+        ])
+        if rev_new or rev_leg or susp:
+            raise ValueError("Session revoked or user suspended")
+        if isinstance(token_pver, int) and pver_str is not None and int(pver_str) > token_pver:
+            raise ValueError("Permissions stale")
+
+    return claims
+
+
 @app.websocket("/ws/flow-monitor/{company_id}")
 async def websocket_endpoint(websocket: WebSocket, company_id: str):
-    # Phase 2: require company-scoped token query param matching path company_id
     token = websocket.query_params.get("token") or websocket.query_params.get("access_token")
-    if not token:
-        await websocket.close(code=4401)
-        return
-    # Lightweight check: token must be non-empty JWT-shaped; full verify is gateway's job
-    # for browser clients that already authenticated. Path company_id must match claim if present.
-    parts = token.split(".")
-    if len(parts) != 3:
+    if not token or len(token.split(".")) != 3:
         await websocket.close(code=4401)
         return
     try:
-        jwt_secret = os.getenv("SUPABASE_JWT_SECRET")
-        if not jwt_secret:
-            logger.error("security_supabase_jwt_secret")
-            await websocket.close(code=4401)
-            return
-        import jwt as pyjwt
-        payload = pyjwt.decode(
-            token, jwt_secret,
-            algorithms=["HS256"],
-            options={"verify_aud": False, "verify_exp": True}
-        )
+        comp_uuid = str(uuid.UUID(company_id))
+    except ValueError:
+        await websocket.close(code=4403)
+        return
+    try:
+        payload = await _verify_ws_tenant_jwt(token)
         claim_company = payload.get("companyId") or payload.get("company_id")
-        if claim_company and str(claim_company) != str(company_id):
+        if not claim_company or str(uuid.UUID(str(claim_company))) != comp_uuid:
             await websocket.close(code=4403)
             return
     except Exception as ex:
-        logger.error("websocket_auth_failure_ex", ex=ex)
+        logger.warning("websocket_flow_monitor_auth_rejected", error=str(ex))
         await websocket.close(code=4401)
         return
 
-    await manager.connect(websocket, company_id)
+    await manager.connect(websocket, comp_uuid)
     try:
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
-        manager.disconnect(websocket, company_id)
+        manager.disconnect(websocket, comp_uuid)
 
 
 
@@ -4018,7 +4067,7 @@ async def create_outbound_call(request: Request):
 
 
 DOMESTIC_ALLOWED_PROVIDERS = frozenset({
-    "hasab", "addisai", "vllm", "ollama", "local", "freeswitch_sip", "edge", "edge_tts",
+    "hasab", "addisai", "vllm", "ollama", "local", "freeswitch_sip",
 })
 
 
@@ -4688,11 +4737,31 @@ async def deploy_agent(agent_id: str, request: Request):
 @app.post("/v1/agents/{agent_id}/voice-preview")
 async def preview_voice(agent_id: str, request: Request):
     company_id = _tenant_id(request)
+    try:
+        agent_uuid = uuid.UUID(agent_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid agent_id UUID") from exc
+
+    if not db_pool:
+        raise HTTPException(status_code=503, detail="Database unavailable")
+    agent_row = await db_pool.fetchrow(
+        "SELECT id FROM agents WHERE id = $1 AND company_id = $2",
+        agent_uuid,
+        uuid.UUID(company_id),
+    )
+    if not agent_row:
+        raise HTTPException(status_code=404, detail="Agent not found")
+
     body = await request.json()
     
     text = body.get("text", "Hello, this is a test.")
-    voice_provider = body.get("voice_provider", "edge")
+    voice_provider = str(body.get("voice_provider", "edge") or "edge").strip()
     voice_id = body.get("voice_id", "en-US-JennyNeural")
+
+    residency_enforced = DATA_RESIDENCY_MODE or os.getenv("DATA_RESIDENCY_MODE", "").lower() == "true"
+    if residency_enforced and voice_provider.lower() not in DOMESTIC_ALLOWED_PROVIDERS:
+        logger.error("DATA_RESIDENCY_VIOLATION", company_id=company_id, provider_type="voice", provider_name=voice_provider)
+        raise HTTPException(status_code=403, detail="Forbidden: External voice provider blocked by DATA_RESIDENCY_MODE")
     
     tts_config = await get_provider_config(company_id, "voice", voice_provider)
     tts_key = tts_config.get("api_key") if tts_config else ""

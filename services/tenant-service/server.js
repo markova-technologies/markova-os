@@ -454,21 +454,7 @@ app.get('/api/admin/analytics', adminGuard, async (req, res) => {
 
 app.get('/api/admin/agents', adminGuard, async (req, res) => {
   try {
-    const result = await pool.query(`
-      SELECT 
-        a.id, 
-        a.name, 
-        a.prompt, 
-        a.voice_provider, 
-        a.voice_id, 
-        a.model_provider, 
-        a.model_id, 
-        a.company_id, 
-        c.name as company_name 
-      FROM public.agents a
-      JOIN public.companies c ON a.company_id = c.id
-      ORDER BY a.created_at DESC
-    `);
+    const result = await pool.query('SELECT * FROM public.platform_admin_list_agents()');
     res.json(result.rows);
   } catch (error) {
     console.error('Admin Get Agents Error:', error);
@@ -478,20 +464,7 @@ app.get('/api/admin/agents', adminGuard, async (req, res) => {
 
 app.get('/api/admin/clients', adminGuard, async (req, res) => {
   try {
-    const result = await pool.query(`
-      SELECT 
-        u.id, 
-        u.name, 
-        u.email, 
-        u.role, 
-        u.status, 
-        u.company_id, 
-        c.name as company_name,
-        c.plan
-      FROM public.users u
-      JOIN public.companies c ON u.company_id = c.id
-      ORDER BY u.created_at DESC
-    `);
+    const result = await pool.query('SELECT * FROM public.platform_admin_list_clients()');
     res.json(result.rows);
   } catch (error) {
     console.error('Admin Get Clients Error:', error);

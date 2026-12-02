@@ -134,12 +134,6 @@ export class AppController {
     return proxyTo(this.tenantServiceUrl, req, res);
   }
 
-  // Proxy raw JSON body directly to tenant-service (fixes F-28 bodyParser:false and removes F-06 demo key bypass)
-  @All('v1/keys/verify')
-  verifyKeyV1(@Req() req: Request, @Res() res: Response) {
-    return proxyTo(this.tenantServiceUrl, req, res, () => '/api/tenant/keys/verify');
-  }
-
   @All('v1/keys*')
   proxyKeysV1(@Req() req: Request, @Res() res: Response) {
     return proxyTo(this.tenantServiceUrl, req, res, (url) =>

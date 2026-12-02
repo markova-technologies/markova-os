@@ -82,7 +82,7 @@ def record_pass(passed: list[str], msg: str) -> None:
 
 def main() -> int:
     passed: list[str] = []
-    print("=== Starting Stage 2 Live Adversarial Red-Team Audit (ADV-01..ADV-08) ===", flush=True)
+    print("=== Starting Stage 2 + 2.1 Live Adversarial Red-Team Audit (ADV-01..ADV-14) ===", flush=True)
 
     with httpx.Client(base_url=BASE_URL, timeout=20.0) as client:
         # Pre-authenticate personas
@@ -421,7 +421,250 @@ def main() -> int:
         assert r_hs.status_code == 401, f"ADV-08 FAIL: HS256 public-key confusion JWT returned {r_hs.status_code} {r_hs.text}"
         record_pass(passed, "ADV-08: Forged alg:none & HS256 RSA-public-key confusion JWTs rejected with 401")
 
-    print(f"\n=== ALL {len(passed)}/8 STAGE 2 ADVERSARIAL RED-TEAM GATES PASSED ===", flush=True)
+        # ── ADV-09: Case-Sensitivity & Multi-Slash RBAC / ZTNA Bypass Attempts (SH-01)
+        case_attempts = [
+            ("POST", "/API/tools", {"name": "hack", "webhook_url": "https://example.com", "method": "POST"}),
+            ("DELETE", f"/API/builder/agents/{AGENT_A1_ID}", None),
+            ("DELETE", f"/V1/agents/{AGENT_A1_ID}", None),
+        ]
+        for method, path, payload in case_attempts:
+            r_cs = client.request(method, path, headers=hdr_viewer_a, json=payload)
+            assert r_cs.status_code == 403, (
+                f"ADV-09 FAIL (SH-01): viewer_a {method} {path} returned {r_cs.status_code} {r_cs.text} (expected 403)"
+            )
+
+        # Use raw http.client for literal multi-slash paths (httpx treats //api/... as scheme-relative host)
+        import http.client
+        for raw_path in ("//api/tools", "//v1/tools"):
+            conn = http.client.HTTPConnection("127.0.0.1", 18000, timeout=10)
+            try:
+                conn.request(
+                    "POST",
+                    raw_path,
+                    body=json.dumps({"name": "hack", "webhook_url": "https://example.com", "method": "POST"}),
+                    headers={"Authorization": f"Bearer {viewer_a_token}", "Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                body_txt = resp.read().decode("utf-8", errors="replace")
+                assert resp.status == 403, (
+                    f"ADV-09 FAIL (SH-01): viewer_a raw POST {raw_path} returned {resp.status} {body_txt} (expected 403)"
+                )
+            finally:
+                conn.close()
+
+        r_admin_upper = client.get("/V1/admin/companies", headers={"Authorization": f"Bearer {pa_token}"})
+        assert r_admin_upper.status_code == 403 and "Zero Trust" in r_admin_upper.text, (
+            f"ADV-09 FAIL (SH-01): /V1/admin/companies without CF Access returned {r_admin_upper.status_code} {r_admin_upper.text}"
+        )
+        record_pass(passed, "ADV-09 (SH-01): Uppercase/mixed-case & multi-slash RBAC/ZTNA bypasses blocked with 403")
+
+        # ── ADV-10: /v1/keys/verify Block, Live Sandbox Guard & PATCH Key Revocation (SH-02)
+        for kv_path in ("/v1/keys/verify", "/V1/keys/verify"):
+            r_kv = client.post(kv_path, headers=hdr_owner_a, json={"apiKey": "mk_test_123"})
+            assert r_kv.status_code == 403, f"ADV-10 FAIL (SH-02): {kv_path} returned {r_kv.status_code} {r_kv.text}"
+
+        r_key_create = client.post(
+            "/v1/keys",
+            headers=hdr_owner_a,
+            json={"name": "stage21-live-key", "environment": "live"},
+        )
+        assert r_key_create.status_code == 201, f"ADV-10 FAIL: Create live API key failed: {r_key_create.status_code} {r_key_create.text}"
+        key_data = r_key_create.json()
+        key_id = key_data["id"]
+        raw_key = key_data["api_key"]
+        try:
+            r_key_agents = client.get("/v1/agents", headers={"x-api-key": raw_key})
+            assert r_key_agents.status_code == 200, f"ADV-10 FAIL: Valid live key GET /v1/agents returned {r_key_agents.status_code}"
+
+            r_live_tc = client.post(
+                f"/api/agents/{AGENT_A1_ID}/test-call",
+                headers={"x-api-key": raw_key},
+                json={},
+            )
+            assert r_live_tc.status_code == 403 and "sandbox-only" in r_live_tc.text.lower(), (
+                f"ADV-10 FAIL (SH-01): Live API key on /api/agents/:id/test-call returned {r_live_tc.status_code} {r_live_tc.text}"
+            )
+
+            r_v_rev = client.patch(f"/v1/keys/{key_id}/revoke", headers=hdr_viewer_a)
+            assert r_v_rev.status_code == 403, f"ADV-10 FAIL: viewer_a PATCH revoke returned {r_v_rev.status_code}"
+
+            r_o_rev = client.patch(f"/v1/keys/{key_id}/revoke", headers=hdr_owner_a)
+            assert r_o_rev.status_code == 200 and r_o_rev.json().get("status") == "revoked", (
+                f"ADV-10 FAIL (SH-02): owner_a PATCH /v1/keys/:id/revoke failed: {r_o_rev.status_code} {r_o_rev.text}"
+            )
+        finally:
+            r_k_del = client.delete(f"/v1/keys/{key_id}", headers=hdr_owner_a)
+            assert r_k_del.status_code == 200, f"ADV-10 cleanup DELETE key failed: {r_k_del.status_code}"
+        record_pass(passed, "ADV-10 (SH-02): /v1/keys/verify blocked (403), live /api/test-call sandbox guard enforced & PATCH revoke 200")
+
+        # ── ADV-11: /ws/flow-monitor RS256 JWKS + Cross-Tenant Block & voice-preview Ownership/Residency (SH-03)
+        rc_ws, out_ws, err_ws = docker_exec(
+            "orchestrator",
+            [
+                "python", "-c",
+                "\n".join([
+                    "import asyncio, json, websockets",
+                    "async def run():",
+                    "    res = {}",
+                    f"    for label, tok in [('forged', 'forged.hs256.tok'), ('cross_tenant', {owner_b_token!r}), ('valid', {owner_a_token!r})]:",
+                    f"        uri = 'ws://127.0.0.1:6000/ws/flow-monitor/{TENANT_A_ID}?token=' + tok",
+                    "        try:",
+                    "            async with websockets.connect(uri, open_timeout=5) as ws:",
+                    "                res[label] = 'CONNECTED'",
+                    "        except Exception as e:",
+                    "            code = getattr(e, 'code', None) or getattr(getattr(e, 'response', None), 'status_code', None) or getattr(e, 'status_code', None) or type(e).__name__",
+                    "            res[label] = f'REJECTED:{code}'",
+                    "    print(json.dumps(res))",
+                    "asyncio.run(run())",
+                ]),
+            ],
+        )
+        assert rc_ws == 0, f"ADV-11 WS probe crashed: rc={rc_ws} out={out_ws} err={err_ws}"
+        ws_res = json.loads(out_ws.splitlines()[-1])
+        assert ws_res.get("forged", "").startswith("REJECTED:"), f"ADV-11 FAIL: Forged WS token accepted: {ws_res}"
+        assert ws_res.get("cross_tenant", "").startswith("REJECTED:"), f"ADV-11 FAIL: Cross-tenant WS token accepted: {ws_res}"
+        assert ws_res.get("valid") == "CONNECTED", f"ADV-11 FAIL: Valid RS256 WS token rejected: {ws_res}"
+
+        r_vp_cross = client.post(
+            f"/v1/agents/{AGENT_A1_ID}/voice-preview",
+            headers=hdr_owner_b,
+            json={"text": "hello", "voice_provider": "edge"},
+        )
+        assert r_vp_cross.status_code == 404, (
+            f"ADV-11 FAIL (SH-03): Cross-tenant voice-preview returned {r_vp_cross.status_code} {r_vp_cross.text}"
+        )
+
+        rc_vp_dr, out_vp_dr, err_vp_dr = docker_exec(
+            "orchestrator",
+            [
+                "python", "-c",
+                "\n".join([
+                    "import os, asyncio, json",
+                    "os.environ['DATA_RESIDENCY_MODE'] = 'true'",
+                    "import main",
+                    "from internal_auth import build_internal_headers",
+                    "from fastapi import HTTPException",
+                    "from starlette.requests import Request",
+                    "class FakePool:",
+                    "    async def fetchrow(self, *args, **kwargs): return {'id': args[1]}",
+                    "async def run():",
+                    "    main.db_pool = FakePool()",
+                    f"    hdrs = build_internal_headers('api-gateway', '{TENANT_A_ID}', '{OWNER_A_ID}')",
+                    "    raw_headers = [(k.lower().encode('latin-1'), v.encode('latin-1')) for k, v in hdrs.items()]",
+                    "    body_bytes = json.dumps({'text': 'selam', 'voice_provider': 'edge'}).encode('utf-8')",
+                    "    async def receive():",
+                    "        return {'type': 'http.request', 'body': body_bytes, 'more_body': False}",
+                    f"    scope = {{'type': 'http', 'method': 'POST', 'path': '/v1/agents/{AGENT_A1_ID}/voice-preview', 'headers': raw_headers, 'client': ('127.0.0.1', 12345), 'query_string': b''}}",
+                    "    req = Request(scope, receive)",
+                    "    try:",
+                    f"        await main.preview_voice('{AGENT_A1_ID}', req)",
+                    "        print('FAIL_ALLOWED')",
+                    "    except HTTPException as e:",
+                    "        print(f'BLOCKED:{e.status_code}:{e.detail}')",
+                    "asyncio.run(run())",
+                ]),
+            ],
+        )
+        assert rc_vp_dr == 0 and "BLOCKED:403:" in out_vp_dr and "DATA_RESIDENCY_MODE" in out_vp_dr, (
+            f"ADV-11 FAIL (SH-03): DATA_RESIDENCY_MODE=true did not block edge TTS in voice-preview: rc={rc_vp_dr} out={out_vp_dr} err={err_vp_dr}"
+        )
+        record_pass(passed, "ADV-11 (SH-03): /ws/flow-monitor RS256 JWKS enforced & voice-preview ownership (404) + DATA_RESIDENCY_MODE (403)")
+
+        # ── ADV-12: exchange-supabase Pre-Tenant Lookup & Auto-Provisioning Under FORCE RLS (BUG-01)
+        oauth_test_email = f"oauth_stage21_{int(time.time())}@tenant-new.test"
+        rc_ex, out_ex, err_ex = docker_exec(
+            "auth-service",
+            [
+                "node", "-e",
+                (
+                    "const { provisionOrResolveSupabaseUser } = require('./server.js');"
+                    "(async () => {"
+                    "  const ex = await provisionOrResolveSupabaseUser({ email: 'owner_a@tenant-a.test' }, { headers: {}, ip: '127.0.0.1' });"
+                    f"  const nw = await provisionOrResolveSupabaseUser({{ email: '{oauth_test_email}', user_metadata: {{ full_name: 'OAuth Stage21' }} }}, {{ headers: {{}}, ip: '127.0.0.1' }});"
+                    "  console.log('EXCHANGE_JSON:' + JSON.stringify({ existingCompanyId: ex.user.company_id, newCompanyId: nw.user.company_id, newToken: nw.token }));"
+                    "  process.exit(0);"
+                    "})().catch(e => { console.error(e); process.exit(1); });"
+                ),
+            ],
+        )
+        assert rc_ex == 0, f"ADV-12 FAIL (BUG-01): exchange-supabase FORCE RLS probe failed: rc={rc_ex} out={out_ex} err={err_ex}"
+        ex_line = [ln for ln in out_ex.splitlines() if ln.startswith("EXCHANGE_JSON:")]
+        assert ex_line, f"ADV-12 FAIL: Missing EXCHANGE_JSON output: {out_ex}"
+        ex_data = json.loads(ex_line[-1].split("EXCHANGE_JSON:", 1)[1])
+        assert ex_data["existingCompanyId"] == TENANT_A_ID, f"ADV-12 FAIL: Existing OAuth user resolved wrong tenant: {ex_data}"
+        assert ex_data["newCompanyId"] and ex_data["newCompanyId"] != TENANT_A_ID, f"ADV-12 FAIL: New OAuth user not isolated: {ex_data}"
+        try:
+            r_new_me = client.get("/v1/users/me", headers={"Authorization": f"Bearer {ex_data['newToken']}"})
+            assert r_new_me.status_code == 200 and r_new_me.json().get("company_id") == ex_data["newCompanyId"], (
+                f"ADV-12 FAIL: Auto-provisioned OAuth RS256 token rejected on /v1/users/me: {r_new_me.status_code} {r_new_me.text}"
+            )
+        finally:
+            psql_migrator(f"DELETE FROM public.companies WHERE id = '{ex_data['newCompanyId']}';")
+        record_pass(passed, "ADV-12 (BUG-01): exchange-supabase resolves existing & auto-provisions new tenant under markova_app FORCE RLS")
+
+        # ── ADV-13: Workspace Slug Lookup, Workspace Login & Multi-Org Switcher Under FORCE RLS (BUG-02)
+        r_slug = client.get("/v1/workspace/abyssinia-demo-bank")
+        assert r_slug.status_code == 200 and r_slug.json().get("workspace", {}).get("id") == TENANT_A_ID, (
+            f"ADV-13 FAIL (BUG-02): GET /v1/workspace/abyssinia-demo-bank failed: {r_slug.status_code} {r_slug.text}"
+        )
+
+        r_wl_cross = client.post(
+            "/v1/auth/workspace-login",
+            json={"slug": "abyssinia-demo-bank", "email": "owner_b@tenant-b.test", "password": "TenantB_TestOnly!2026"},
+        )
+        assert r_wl_cross.status_code == 403 and "CROSS_ORG_ACCESS_DENIED" in r_wl_cross.text, (
+            f"ADV-13 FAIL (BUG-02): Cross-org workspace-login returned {r_wl_cross.status_code} {r_wl_cross.text}"
+        )
+
+        r_wl_ok = client.post(
+            "/v1/auth/workspace-login",
+            json={"slug": "abyssinia-demo-bank", "email": "owner_a@tenant-a.test", "password": "TenantA_TestOnly!2026"},
+        )
+        assert r_wl_ok.status_code == 200, f"ADV-13 FAIL (BUG-02): Valid workspace-login failed: {r_wl_ok.status_code} {r_wl_ok.text}"
+        wl_data = r_wl_ok.json()
+        r_wl_me = client.get("/v1/users/me", headers={"Authorization": f"Bearer {wl_data['token']}"})
+        assert r_wl_me.status_code == 200, f"ADV-13 FAIL: workspace-login RS256 token rejected on /v1/users/me: {r_wl_me.status_code} {r_wl_me.text}"
+        r_wl_ref = client.post("/v1/auth/refresh", json={"refreshToken": wl_data["refreshToken"]})
+        assert r_wl_ref.status_code == 200, f"ADV-13 FAIL: workspace-login refreshToken failed rotation: {r_wl_ref.status_code} {r_wl_ref.text}"
+
+        psql_migrator(
+            f"INSERT INTO public.user_companies (user_id, company_id, role, status) "
+            f"VALUES ('{OWNER_A_ID}', '{TENANT_B_ID}', 'admin', 'active') ON CONFLICT DO NOTHING;"
+        )
+        try:
+            r_sw = client.post(
+                "/v1/auth/switch-workspace",
+                headers=hdr_owner_a,
+                json={"targetCompanyId": TENANT_B_ID},
+            )
+            assert r_sw.status_code == 200 and r_sw.json().get("user", {}).get("company_id") == TENANT_B_ID, (
+                f"ADV-13 FAIL (BUG-02): switch-workspace failed under FORCE RLS: {r_sw.status_code} {r_sw.text}"
+            )
+            sw_token = r_sw.json()["token"]
+            r_sw_me = client.get("/v1/users/me", headers={"Authorization": f"Bearer {sw_token}"})
+            assert r_sw_me.status_code == 200 and r_sw_me.json().get("company_id") == TENANT_B_ID, (
+                f"ADV-13 FAIL: Switched token did not resolve Tenant B on /v1/users/me: {r_sw_me.status_code} {r_sw_me.text}"
+            )
+            home_cid = psql_migrator(f"SELECT company_id FROM public.users WHERE id = '{OWNER_A_ID}';")
+            assert home_cid == TENANT_A_ID, f"ADV-13 FAIL: switch-workspace mutated users.company_id to {home_cid}!"
+        finally:
+            psql_migrator(
+                f"DELETE FROM public.user_companies WHERE user_id = '{OWNER_A_ID}' AND company_id = '{TENANT_B_ID}';"
+            )
+        record_pass(passed, "ADV-13 (BUG-02): Workspace slug, workspace-login (+ hashed refresh) & multi-org switch-workspace verified under FORCE RLS")
+
+        # ── ADV-14: Platform Admin /v1/admin/agents & /v1/admin/clients Under FORCE RLS (BUG-03)
+        r_adm_ag = client.get("/v1/admin/agents", headers=pa_hdr)
+        assert r_adm_ag.status_code == 200 and isinstance(r_adm_ag.json(), list) and len(r_adm_ag.json()) >= 2, (
+            f"ADV-14 FAIL (BUG-03): GET /v1/admin/agents failed under FORCE RLS: {r_adm_ag.status_code} {r_adm_ag.text}"
+        )
+        r_adm_cl = client.get("/v1/admin/clients", headers=pa_hdr)
+        assert r_adm_cl.status_code == 200 and isinstance(r_adm_cl.json(), list) and len(r_adm_cl.json()) >= 5, (
+            f"ADV-14 FAIL (BUG-03): GET /v1/admin/clients failed under FORCE RLS: {r_adm_cl.status_code} {r_adm_cl.text}"
+        )
+        record_pass(passed, f"ADV-14 (BUG-03): Platform Admin RPCs list {len(r_adm_ag.json())} agents & {len(r_adm_cl.json())} clients under FORCE RLS")
+
+    print(f"\n=== ALL {len(passed)}/14 STAGE 2 + 2.1 ADVERSARIAL RED-TEAM GATES PASSED ===", flush=True)
     return 0
 
 

@@ -70,6 +70,9 @@ export function proxyTo(
         headers['x-gateway-timestamp'] = gwTs;
         headers['x-tenant-id'] = tenantId;
         headers['x-company-id'] = tenantId;
+        if (srcReq.headers['x-service-auth']) {
+          headers['x-service-auth'] = srcReq.headers['x-service-auth'] as string;
+        }
         if (srcReq.headers['x-user-id']) {
           headers['x-user-id'] = srcReq.headers['x-user-id'] as string;
         }
