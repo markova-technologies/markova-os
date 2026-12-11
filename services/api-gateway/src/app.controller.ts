@@ -324,9 +324,12 @@ export class AppController {
     return res.json({ status: 'OK', gateway: 'api-gateway' });
   }
 
-  // Static OpenAPI + docs (public)
+  // Static OpenAPI + docs (disabled by default in production unless ENABLE_PUBLIC_DOCS=true — A3)
   @Get(['openapi.yaml', 'v1/openapi.yaml'])
   getOpenApi(@Res() res: Response) {
+    if (process.env.ENABLE_PUBLIC_DOCS !== 'true') {
+      return res.status(404).json({ error: 'Not Found' });
+    }
     const candidates = [
       path.join(process.cwd(), 'openapi.yaml'),
       path.join(__dirname, '..', 'openapi.yaml'),
@@ -345,27 +348,27 @@ export class AppController {
 
   @Get(['docs', 'docs/', 'v1/docs'])
   getDocs(@Res() res: Response) {
+    if (process.env.ENABLE_PUBLIC_DOCS !== 'true') {
+      return res.status(404).json({ error: 'Not Found' });
+    }
     return res.type('html').send(`<!DOCTYPE html>
-<html>
-<head>
-  <title>Markova API Docs</title>
-  <meta charset="utf-8"/>
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css">
-</head>
+<html lang="en">
+<head><title>Markova API Reference</title><meta charset="utf-8"/></head>
 <body>
-  <div id="swagger-ui"></div>
-  <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
-  <script>
-    SwaggerUIBundle({ url: '/openapi.yaml', dom_id: '#swagger-ui', deepLinking: true });
-  </script>
+  <main>
+    <h1>Markova OS API Reference</h1>
+    <p>Machine-readable OpenAPI 3.1 specification is served at <a href="/v1/openapi.yaml">/v1/openapi.yaml</a>.</p>
+  </main>
 </body>
 </html>`);
   }
 
-  // Public pricing page (no login) — Phase 3
+  // Legacy HTML pricing page disabled by default unless ENABLE_PUBLIC_DOCS=true (JSON /v1/pricing remains active — A3)
   @Get(['pricing', 'pricing/'])
   getPricingPage(@Res() res: Response) {
+    if (process.env.ENABLE_PUBLIC_DOCS !== 'true') {
+      return res.status(404).json({ error: 'Not Found' });
+    }
     return res.type('html').send(`<!DOCTYPE html>
 <html lang="en">
 <head>

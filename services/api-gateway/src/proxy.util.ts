@@ -44,7 +44,7 @@ export function proxyTo(
         delete headers[h];
       }
 
-      // Forward pass-through client headers
+      // Forward pass-through client & cookie-refresh CSRF headers (A8) + resolved client IP (A5)
       if (srcReq.headers['authorization']) {
         headers['authorization'] = srcReq.headers['authorization'] as string;
       }
@@ -56,6 +56,19 @@ export function proxyTo(
       }
       if (srcReq.headers['x-idempotency-key']) {
         headers['x-idempotency-key'] = srcReq.headers['x-idempotency-key'] as string;
+      }
+      if (srcReq.headers['cookie']) {
+        headers['cookie'] = srcReq.headers['cookie'] as string;
+      }
+      if (srcReq.headers['origin']) {
+        headers['origin'] = srcReq.headers['origin'] as string;
+      }
+      if (srcReq.headers['x-markova-csrf']) {
+        headers['x-markova-csrf'] = srcReq.headers['x-markova-csrf'] as string;
+      }
+      const resolvedIp = srcReq.ip || srcReq.socket?.remoteAddress || '';
+      if (resolvedIp) {
+        headers['x-forwarded-for'] = String(resolvedIp);
       }
 
       // Only forward identity headers if cryptographically signed by AuthMiddleware

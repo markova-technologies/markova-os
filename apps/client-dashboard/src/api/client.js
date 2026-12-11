@@ -4,65 +4,71 @@ import { supabase } from '../config/supabase'
 import apiCache from '../utils/apiCache'
 
 // Single gateway. Dev: '' -> Vite proxies /v1 to :8000. Prod: set VITE_API_URL to the gateway.
-const API_BASE = import.meta.env.VITE_API_URL || '';
+const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
 
 const api = axios.create({
   baseURL: `${API_BASE}/v1`,
+  withCredentials: true,
 });
 
-// --- In-memory session cache to eliminate per-request getSession() overhead ---
-let _cachedSession = null;
-let _sessionExpiry = 0;
+// --- In-memory access token store (refresh token lives strictly in HttpOnly cookie — A8 / CWE-922) ---
+let _accessToken = null;
 
-// --- Token storage (single source of truth) ---
-export const DEMO_MODE_KEY = 'markova_demo_mode'
-export const DEMO_CREDENTIALS = {
-  email: 'demo@markova.et',
-  password: 'MarkovaDemo2026!',
-}
-export const DEMO_USER = {
-  id: 'demo-user',
-  email: DEMO_CREDENTIALS.email,
-  name: 'Demo Developer',
-  companyName: 'Markova Demo',
-  role: 'owner',
-  permissions: ['*'],
-  plan: 'plus',
-}
+// --- Demo mode (strictly gated off in production builds via VITE_ENABLE_DEMO !== 'true') ---
+export const DEMO_ENABLED = import.meta.env.VITE_ENABLE_DEMO === 'true';
+export const DEMO_MODE_KEY = 'markova_demo_mode';
+export const DEMO_CREDENTIALS = DEMO_ENABLED
+  ? {
+      email: 'demo@markova.et',
+      password: 'MarkovaDemo2026!',
+    }
+  : null;
+export const DEMO_USER = DEMO_ENABLED
+  ? {
+      id: 'demo-user',
+      email: 'demo@markova.et',
+      name: 'Demo Developer',
+      companyName: 'Markova Demo',
+      role: 'owner',
+      permissions: ['*'],
+      plan: 'plus',
+    }
+  : null;
+
+const isDemoToken = (token) =>
+  DEMO_ENABLED && Boolean(token && (token === 'demo-token' || String(token).startsWith('demo-token')));
 
 export const isDemoMode = () => {
-  const token = localStorage.getItem('token');
-  if (token && !token.startsWith('demo-token') && token !== 'demo-token') {
+  if (!DEMO_ENABLED) return false;
+  if (_accessToken && !isDemoToken(_accessToken)) {
     return false;
   }
   return localStorage.getItem(DEMO_MODE_KEY) === '1';
 };
 
 export const enterDemoMode = () => {
-  localStorage.setItem(DEMO_MODE_KEY, '1')
-  localStorage.setItem('onboardingComplete', '1')
-  localStorage.setItem('user', JSON.stringify(DEMO_USER))
-  tokenStore.set('demo-token', 'demo-refresh')
-}
+  if (!DEMO_ENABLED || !DEMO_USER) return;
+  localStorage.setItem(DEMO_MODE_KEY, '1');
+  localStorage.setItem('onboardingComplete', '1');
+  localStorage.setItem('user', JSON.stringify(DEMO_USER));
+  _accessToken = 'demo-token';
+};
 
 export const tokenStore = {
-  get: () => localStorage.getItem('token'),
-  getRefresh: () => localStorage.getItem('refreshToken'),
-  set: (token, refreshToken) => {
-    if (token) localStorage.setItem('token', token);
-    if (refreshToken) localStorage.setItem('refreshToken', refreshToken);
-    if (token && !token.startsWith('demo-token') && token !== 'demo-token') {
+  get: () => _accessToken,
+  getRefresh: () => null,
+  set: (token, _refreshToken) => {
+    _accessToken = token || null;
+    if (token && !isDemoToken(token)) {
       localStorage.removeItem(DEMO_MODE_KEY);
     }
   },
   clear: () => {
-    localStorage.removeItem('token');
-    localStorage.removeItem('refreshToken');
+    _accessToken = null;
     localStorage.removeItem('user');
     localStorage.removeItem(DEMO_MODE_KEY);
-    _cachedSession = null;
-    _sessionExpiry = 0;
     apiCache.clear();
+    axios.post(`${API_BASE}/v1/auth/logout`, {}, { withCredentials: true }).catch(() => {});
     supabase.auth.signOut().catch(() => {});
   },
 };
@@ -73,23 +79,60 @@ export const ENVIRONMENT_STORAGE_KEY = 'markova_environment';
 export const currentEnvironment = () =>
   localStorage.getItem(ENVIRONMENT_STORAGE_KEY) === 'live' ? 'live' : 'test';
 
-// Attach bearer JWT and the active environment on every request.
-api.interceptors.request.use(async (config) => {
-  let token = tokenStore.get();
-  // Check if Supabase session is active with 10s memory cache to prevent latency spikes
-  if (!token || token === 'demo-token') {
-    if (!_cachedSession || Date.now() > _sessionExpiry) {
-      const { data: { session } } = await supabase.auth.getSession().catch(() => ({ data: {} }));
-      _cachedSession = session;
-      _sessionExpiry = Date.now() + 10000;
-    }
-    const session = _cachedSession;
-    if (session?.access_token) {
-      token = session.access_token;
-      tokenStore.set(session.access_token, session.refresh_token);
-    }
+let _refreshInFlight = null;
+
+export const silentRefreshSession = async () => {
+  if (isDemoMode()) return null;
+  if (!_refreshInFlight) {
+    _refreshInFlight = axios
+      .post(
+        `${API_BASE}/v1/auth/refresh`,
+        {},
+        {
+          withCredentials: true,
+          headers: { 'x-markova-csrf': '1' },
+        },
+      )
+      .then(({ data }) => {
+        if (data?.token) {
+          tokenStore.set(data.token);
+          return data.token;
+        }
+        return null;
+      })
+      .finally(() => {
+        _refreshInFlight = null;
+      });
   }
-  if (token && token !== 'demo-token' && !token.startsWith('demo-token')) {
+  return _refreshInFlight;
+};
+
+export const exchangeSupabaseSession = async (supabaseAccessToken) => {
+  if (!supabaseAccessToken) {
+    throw new Error('Missing Supabase access token for exchange');
+  }
+  const { data } = await axios.post(
+    `${API_BASE}/v1/auth/exchange-supabase`,
+    {},
+    {
+      headers: { Authorization: `Bearer ${supabaseAccessToken}` },
+      withCredentials: true,
+    },
+  );
+  if (!data?.token) {
+    throw new Error('Token exchange failed: missing Markova RS256 token');
+  }
+  tokenStore.set(data.token);
+  if (data.user) {
+    localStorage.setItem('user', JSON.stringify(data.user));
+  }
+  return { data };
+};
+
+// Attach Markova RS256 bearer JWT and the active environment on every request.
+api.interceptors.request.use((config) => {
+  const token = tokenStore.get();
+  if (token && !isDemoToken(token)) {
     config.headers.Authorization = `Bearer ${token}`;
   }
   config.headers['x-markova-env'] = currentEnvironment();
@@ -106,18 +149,15 @@ api.interceptors.request.use(async (config) => {
   return config;
 });
 
-// On 401: try one silent refresh, replay the request, else log out.
-let refreshing = null;
+// On 401: try one single-flight HttpOnly cookie refresh, replay the request, else log out.
 api.interceptors.response.use(
   (r) => r,
   async (error) => {
     const original = error.config;
     const status = error.response?.status;
-    const refreshToken = tokenStore.getRefresh();
 
     if (
       status === 401 &&
-      refreshToken &&
       !isDemoMode() &&
       original &&
       !original._retried &&
@@ -125,20 +165,18 @@ api.interceptors.response.use(
     ) {
       original._retried = true;
       try {
-        refreshing = refreshing || axios.post(`${API_BASE}/v1/auth/refresh`, { refreshToken });
-        const { data } = await refreshing;
-        refreshing = null;
-        tokenStore.set(data.token);
-        original.headers.Authorization = `Bearer ${data.token}`;
-        return api(original);
+        const freshToken = await silentRefreshSession();
+        if (freshToken) {
+          original.headers.Authorization = `Bearer ${freshToken}`;
+          return api(original);
+        }
       } catch {
-        refreshing = null;
+        // Fall through to logout cleanup below
       }
     }
 
     if (status === 401) {
-      // Demo sessions have no real JWT — keep the user in the app shell.
-      if (isDemoMode()) return Promise.reject(error)
+      if (isDemoMode()) return Promise.reject(error);
       tokenStore.clear();
       if (!window.location.pathname.startsWith('/login')) {
         window.location.href = '/login';
@@ -148,7 +186,7 @@ api.interceptors.response.use(
   }
 );
 
-// ---------- Auth (Supabase + Gateway Hybrid) ----------
+// ---------- Auth (Supabase -> Markova RS256 Exchange + Cookie Refresh) ----------
 export const register = async (data) => {
   if (import.meta.env.VITE_SUPABASE_URL && !import.meta.env.VITE_SUPABASE_URL.includes('placeholder')) {
     const { data: sbData, error } = await supabase.auth.signUp({
@@ -160,7 +198,7 @@ export const register = async (data) => {
           companyName: data.companyName,
         },
       },
-    })
+    });
     if (error) {
       const details = error.msg || error.message || error.error_description || error.hint || error.statusText || (typeof error === 'object' ? JSON.stringify(error, Object.getOwnPropertyNames(error)) : String(error));
       throw new Error(`[Supabase SignUp Failure] ${details}`);
@@ -171,15 +209,21 @@ export const register = async (data) => {
     if (!sbData.user) {
       throw new Error('[Supabase SignUp Failure] No user returned from signup.');
     }
-    const user = {
-      id: sbData.user?.id,
-      email: sbData.user?.email,
-      name: data.name || sbData.user?.user_metadata?.name,
-      companyName: data.companyName || sbData.user?.user_metadata?.companyName,
+    if (sbData.session?.access_token) {
+      return exchangeSupabaseSession(sbData.session.access_token);
     }
-    const token = sbData.session?.access_token || 'sb-token'
-    const refreshToken = sbData.session?.refresh_token || 'sb-refresh'
-    return { data: { token, refreshToken, user } }
+    return {
+      data: {
+        token: null,
+        emailConfirmationRequired: true,
+        user: {
+          id: sbData.user.id,
+          email: sbData.user.email,
+          name: data.name || sbData.user.user_metadata?.name,
+          companyName: data.companyName || sbData.user.user_metadata?.companyName,
+        },
+      },
+    };
   }
   return api.post('/auth/register', data).catch(err => {
     const details = err.response?.data?.message || err.response?.data?.error || err.message || String(err);
@@ -192,23 +236,15 @@ export const login = async (email, password) => {
     const { data: sbData, error } = await supabase.auth.signInWithPassword({
       email,
       password,
-    })
+    });
     if (error) {
       const details = error.message || error.error_description || error.hint || error.statusText || (typeof error === 'object' ? JSON.stringify(error, Object.getOwnPropertyNames(error)) : String(error));
       throw new Error(`[Supabase SignIn Failure] ${details}`);
     }
-    if (!sbData.user) {
-      throw new Error('[Supabase SignIn Failure] No user returned from login.');
+    if (!sbData.user || !sbData.session?.access_token) {
+      throw new Error('[Supabase SignIn Failure] No active session returned from login.');
     }
-    const user = {
-      id: sbData.user?.id,
-      email: sbData.user?.email,
-      name: sbData.user?.user_metadata?.name || email.split('@')[0],
-      companyName: sbData.user?.user_metadata?.companyName || 'Markova Enterprise',
-    }
-    const token = sbData.session?.access_token
-    const refreshToken = sbData.session?.refresh_token
-    return { data: { token, refreshToken, user } }
+    return exchangeSupabaseSession(sbData.session.access_token);
   }
   return api.post('/auth/login', { email, password }).catch(err => {
     const details = err.response?.data?.message || err.response?.data?.error || err.message || String(err);
@@ -223,18 +259,22 @@ export const loginWithGoogle = async () => {
       options: {
         redirectTo: `${window.location.origin}/app`,
       },
-    })
-    if (error) throw error
-    return data
+    });
+    if (error) throw error;
+    return data;
   }
-  enterDemoMode()
-  window.location.href = '/app'
+  if (DEMO_ENABLED) {
+    enterDemoMode();
+    window.location.href = '/app';
+    return;
+  }
+  throw new Error('OAuth login is not configured.');
 };
 
-export const refresh = (refreshToken) => api.post('/auth/refresh', { refreshToken });
+export const refresh = () => silentRefreshSession();
 export const logout = async () => {
-  await supabase.auth.signOut().catch(() => {});
-  return api.post('/auth/logout').catch(() => ({}));
+  tokenStore.clear();
+  return { data: { success: true } };
 };
 export const getMe = async () => {
   if (isDemoMode()) {
@@ -251,18 +291,7 @@ export const getMe = async () => {
       }
     };
   }
-  const { data: { user } } = await supabase.auth.getUser().catch(() => ({ data: {} }))
-  if (user) {
-    return {
-      data: {
-        id: user.id,
-        email: user.email,
-        name: user.user_metadata?.name || user.email.split('@')[0],
-        companyName: user.user_metadata?.companyName || 'Markova Enterprise',
-      }
-    }
-  }
-  return api.get('/auth/me');
+  return api.get('/users/me');
 };
 
 
@@ -2346,7 +2375,7 @@ export const workspaceLogin = async ({ slug, email, password }) => {
   try {
     return await api.post('/auth/workspace-login', { slug, email, password });
   } catch (err) {
-    if (isDemoMode() || !err.response || email === 'demo@markova.et') {
+    if (import.meta.env.VITE_ENABLE_DEMO === 'true' && (isDemoMode() || !err.response || email === 'demo@markova.et')) {
       const demoUser = {
         id: 'demo-emp-' + Math.random().toString(36).substring(2, 7),
         name: email.split('@')[0],

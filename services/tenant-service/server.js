@@ -21,7 +21,12 @@ const { buildCorsOptions, applyExpressSecurityHeaders } = require('../../kernel/
 
 applyExpressSecurityHeaders(app);
 app.use(cors(buildCorsOptions()));
-app.use(express.json({ limit: '512kb' }));
+app.use(express.json({
+  limit: '512kb',
+  verify: (req, _res, buf) => {
+    req.rawBody = buf;
+  },
+}));
 
 // Postgres Connection Pool tuned for Supavisor :6543 budget (ADR-10) + AsyncLocalStorage FORCE RLS
 const pool = wrapPoolWithRls(new Pool({
@@ -116,6 +121,23 @@ app.get(['/health', '/api/health', '/v1/health', '/api/tenant/health'], (req, re
 });
 
 // The /verify endpoint is called by API Gateway internally
+const ALLOWED_API_KEY_SCOPES = new Set([
+  'agents:read',
+  'agents:create',
+  'agents:update',
+  'knowledge:read',
+  'knowledge:create',
+  'knowledge:update',
+  'calls:read',
+  'calls:barge',
+  'analytics:read',
+  'crm:read',
+  'crm:write',
+  'phone:read',
+  'integrations:read',
+]);
+const DEFAULT_API_KEY_SCOPES = ['agents:read', 'calls:read', 'knowledge:read'];
+
 app.post('/api/tenant/keys/verify', internalGuard, async (req, res) => {
   const { apiKey } = req.body;
   if (!apiKey) return res.status(400).json({ error: 'API Key is required' });
@@ -123,7 +145,7 @@ app.post('/api/tenant/keys/verify', internalGuard, async (req, res) => {
   try {
     const keyHash = hashApiKey(apiKey);
     const result = await pool.query(
-      'SELECT company_id, environment, status, plan FROM public.gateway_verify_api_key_hash($1)',
+      'SELECT company_id, environment, status, plan, permissions FROM public.gateway_verify_api_key_hash($1)',
       [keyHash]
     );
 
@@ -138,6 +160,7 @@ app.post('/api/tenant/keys/verify', internalGuard, async (req, res) => {
       companyName: 'Markova Workspace',
       plan: row.plan,
       environment: row.environment || (apiKey.startsWith('mk_live_') ? 'live' : 'test'),
+      permissions: Array.isArray(row.permissions) && row.permissions.length > 0 ? row.permissions : DEFAULT_API_KEY_SCOPES,
     });
   } catch (error) {
     console.error('Verify API Key Error:', error);
@@ -205,13 +228,23 @@ function getPublicPricing() {
   };
 }
 
-function extractBillingSignature(headerValue) {
-  const raw = String(headerValue || '');
-  if (!raw) return null;
-  if (raw.startsWith('sha256=')) return raw.slice('sha256='.length);
-  const v1 = raw.split(',').map((p) => p.trim()).find((p) => p.startsWith('v1='));
-  if (v1) return v1.slice(3);
-  return raw;
+function extractBillingSignatureParts(headerValue) {
+  const raw = String(headerValue || '').trim();
+  if (!raw) return { sig: null, t: null, fromHeaderT: false };
+  if (raw.startsWith('sha256=')) {
+    return { sig: raw.slice('sha256='.length).trim(), t: null, fromHeaderT: false };
+  }
+  const parts = raw.split(',').map((p) => p.trim());
+  const tPart = parts.find((p) => p.startsWith('t='));
+  const v1Part = parts.find((p) => p.startsWith('v1='));
+  if (v1Part) {
+    return {
+      sig: v1Part.slice(3).trim(),
+      t: tPart ? tPart.slice(2).trim() : null,
+      fromHeaderT: Boolean(tPart),
+    };
+  }
+  return { sig: raw, t: null, fromHeaderT: false };
 }
 
 // Public routes (must be registered before TenantGuard)
@@ -220,29 +253,68 @@ app.get('/api/tenant/pricing', (_req, res) => {
 });
 
 app.post('/api/tenant/billing/webhooks/:provider', async (req, res) => {
-  const provider = req.params.provider;
+  const provider = String(req.params.provider || '').replace(/[^a-zA-Z0-9_-]/g, '');
   const secret = process.env.BILLING_WEBHOOK_SECRET;
   if (!secret) {
     return res.status(503).json({ error: 'BILLING_WEBHOOK_SECRET not configured' });
   }
-  const signatureHeader = req.headers['x-billing-signature'] || req.headers['stripe-signature'];
+
+  const signatureHeader = req.headers['stripe-signature'] || req.headers['x-billing-signature'];
   if (!signatureHeader) {
     return res.status(401).json({ error: 'Missing webhook signature' });
   }
 
-  const bodyString = JSON.stringify(req.body || {});
-  const expected = crypto.createHmac('sha256', secret).update(bodyString).digest('hex');
-  const provided = extractBillingSignature(signatureHeader);
-  if (!provided || provided.length !== expected.length) {
+  const { sig: provided, t: headerT, fromHeaderT } = extractBillingSignatureParts(signatureHeader);
+  const rawTimestamp = headerT || String(req.headers['x-billing-timestamp'] || '').trim();
+  const parsedTs = Number(rawTimestamp);
+  if (!rawTimestamp || !Number.isFinite(parsedTs)) {
+    return res.status(401).json({ error: 'Missing or invalid webhook timestamp' });
+  }
+
+  const tsSec = parsedTs > 1e12 ? Math.floor(parsedTs / 1000) : Math.floor(parsedTs);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (Math.abs(nowSec - tsSec) > 300) {
+    return res.status(401).json({ error: 'Webhook timestamp outside 300s replay window' });
+  }
+
+  const rawBodyBuf = Buffer.isBuffer(req.rawBody)
+    ? req.rawBody
+    : Buffer.from(JSON.stringify(req.body || {}), 'utf8');
+  const signedPayload = fromHeaderT
+    ? Buffer.concat([Buffer.from(`${rawTimestamp}.`, 'utf8'), rawBodyBuf])
+    : rawBodyBuf;
+
+  const expected = crypto.createHmac('sha256', secret).update(signedPayload).digest('hex');
+  if (!provided || provided.length !== expected.length || !/^[0-9a-fA-F]+$/.test(provided)) {
     return res.status(401).json({ error: 'Invalid webhook signature' });
   }
   try {
-    const ok = crypto.timingSafeEqual(Buffer.from(provided, 'utf8'), Buffer.from(expected, 'utf8'));
+    const ok = crypto.timingSafeEqual(Buffer.from(provided.toLowerCase(), 'utf8'), Buffer.from(expected, 'utf8'));
     if (!ok) {
       return res.status(401).json({ error: 'Invalid webhook signature' });
     }
   } catch {
     return res.status(401).json({ error: 'Invalid webhook signature' });
+  }
+
+  const eventId = String(req.body?.id || req.body?.event_id || '').trim();
+  if (!eventId || eventId.length > 128) {
+    return res.status(400).json({ error: 'Webhook event id is required' });
+  }
+
+  // Fail-closed Valkey idempotency check (A9 / INSA-GAP-09)
+  if (!redisClient.isReady) {
+    return res.status(503).json({ error: 'Idempotency store unavailable' });
+  }
+  try {
+    const dedupKey = `billing_evt:${provider || 'default'}:${eventId}`;
+    const stored = await redisClient.set(dedupKey, '1', { NX: true, EX: 86400 });
+    if (!stored) {
+      return res.json({ received: true, duplicate: true });
+    }
+  } catch (idempErr) {
+    console.error('Billing webhook idempotency error:', idempErr.message);
+    return res.status(503).json({ error: 'Idempotency store unavailable' });
   }
 
   const eventType = req.body?.type || req.body?.event || 'unknown';
@@ -536,7 +608,7 @@ app.get('/api/tenant/keys', async (req, res) => {
   try {
     const ctx = req.securityContext;
     const result = await tenantDb.query(ctx, 
-      'SELECT id, name, key_prefix, environment, status, created_at FROM tenant_api_keys WHERE company_id = $1 ORDER BY created_at DESC',
+      'SELECT id, name, key_prefix, environment, status, permissions, created_at FROM tenant_api_keys WHERE company_id = $1 ORDER BY created_at DESC',
       [ctx.tenantId]
     );
     res.json(result.rows);
@@ -549,10 +621,23 @@ app.get('/api/tenant/keys', async (req, res) => {
 // Create Company API Key
 // environment: "test" (default, mk_test_*) | "live" (mk_live_*)
 app.post('/api/tenant/keys', async (req, res) => {
-  const { name, environment = 'test' } = req.body;
+  const { name, environment = 'test', permissions } = req.body || {};
   if (!name) return res.status(400).json({ error: 'Key name is required' });
   if (environment !== 'test' && environment !== 'live') {
     return res.status(400).json({ error: 'environment must be "test" or "live"' });
+  }
+
+  let validatedScopes = DEFAULT_API_KEY_SCOPES;
+  if (permissions !== undefined) {
+    if (!Array.isArray(permissions) || permissions.length === 0) {
+      return res.status(400).json({ error: 'permissions must be a non-empty array of allowed scopes' });
+    }
+    const normalizedScopes = Array.from(new Set(permissions.map((s) => String(s || '').trim())));
+    const disallowed = normalizedScopes.filter((s) => !ALLOWED_API_KEY_SCOPES.has(s));
+    if (disallowed.length > 0) {
+      return res.status(400).json({ error: `Disallowed or unknown API key scope(s): ${disallowed.join(', ')}` });
+    }
+    validatedScopes = normalizedScopes;
   }
 
   try {
@@ -562,10 +647,10 @@ app.post('/api/tenant/keys', async (req, res) => {
     const keyHash = hashApiKey(rawToken);
 
     const result = await tenantDb.query(ctx, 
-      `INSERT INTO tenant_api_keys (company_id, name, key_hash, key_prefix, environment, status)
-       VALUES ($1, $2, $3, $4, $5, 'active')
-       RETURNING id, name, key_prefix, environment, status, created_at`,
-      [ctx.tenantId, name, keyHash, keyPrefix, environment]
+      `INSERT INTO tenant_api_keys (company_id, name, key_hash, key_prefix, environment, permissions, status)
+       VALUES ($1, $2, $3, $4, $5, $6, 'active')
+       RETURNING id, name, key_prefix, environment, permissions, status, created_at`,
+      [ctx.tenantId, name, keyHash, keyPrefix, environment, validatedScopes]
     );
 
     // Full key returned ONLY ONCE at creation
@@ -777,33 +862,62 @@ app.post('/api/tenant/usage/increment', internalGuard, async (req, res) => {
   }
 });
 
-// Capture CRM Leads (From Amharic Demo / Voiceflow)
+// Public Marketing Lead Capture (Isolated strictly to platform-owned CONTACT_LEAD_COMPANY_ID — A6 / INSA-GAP-06)
+const CONTACT_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const CONTACT_PHONE_RE = /^[+0-9 ()-]{6,20}$/;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 app.post('/api/contact', async (req, res) => {
-  const { firstName, lastName, email, phone, company, whoYouAre, service, message } = req.body;
-  // Use a default company ID for demo purposes if not provided
-  const companyId = req.headers['x-company-id'] || '00000000-0000-0000-0000-000000000000';
-  const ctx = { tenantId: companyId, isServiceAccount: true }; // Service account for public endpoint
+  const leadCompanyId = String(process.env.CONTACT_LEAD_COMPANY_ID || '').trim();
+  if (!leadCompanyId || !UUID_RE.test(leadCompanyId)) {
+    return res.status(503).json({ success: false, error: 'Lead intake service not configured' });
+  }
+
+  const body = req.body;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return res.status(400).json({ success: false, error: 'Invalid request body' });
+  }
+
+  // Honeypot trap: silently succeed without storing
+  if (typeof body.website === 'string' && body.website.trim().length > 0) {
+    return res.json({ success: true });
+  }
+
+  const firstName = typeof body.firstName === 'string' ? body.firstName.trim() : '';
+  const lastName = typeof body.lastName === 'string' ? body.lastName.trim() : '';
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
+  const company = typeof body.company === 'string' ? body.company.trim() : '';
+  const whoYouAre = typeof body.whoYouAre === 'string' ? body.whoYouAre.trim() : '';
+  const service = typeof body.service === 'string' ? body.service.trim() : '';
+  const message = typeof body.message === 'string' ? body.message.trim() : '';
+
+  if (!email || email.length > 254 || !CONTACT_EMAIL_RE.test(email)) {
+    return res.status(400).json({ success: false, error: 'Valid email address is required' });
+  }
+  if (
+    firstName.length > 100 ||
+    lastName.length > 100 ||
+    company.length > 100 ||
+    whoYouAre.length > 100 ||
+    service.length > 100 ||
+    message.length > 2000
+  ) {
+    return res.status(400).json({ success: false, error: 'Input exceeds maximum field length' });
+  }
+  if (phone && !CONTACT_PHONE_RE.test(phone)) {
+    return res.status(400).json({ success: false, error: 'Invalid phone number format' });
+  }
 
   try {
-    // If the default demo company doesn't exist, we might get a foreign key error.
-    // For a robust system, we should either ensure the company exists, or allow nulls.
-    // But since schema says company_id REFERENCES companies, we need to handle it.
-    // Let's do a simple insert, assuming companyId is valid or letting it fail gracefully.
-    
-    // As a workaround for the demo, let's look up any existing company to attach the lead to
-    const companyResult = await tenantDb.query(ctx, 'SELECT id FROM companies LIMIT 1');
-    const actualCompanyId = companyResult.rows.length > 0 ? companyResult.rows[0].id : null;
-
-    if (!actualCompanyId) {
-      return res.status(400).json({ success: false, message: 'No companies found to attach lead to.' });
-    }
-
-    const result = await tenantDb.query(
-      ctx,
-      `INSERT INTO crm_leads (company_id, first_name, last_name, email, phone, company, role, service_interest, message, source, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-       RETURNING id`,
-      [actualCompanyId, firstName, lastName, email, phone, company, whoYouAre, service, message, 'voiceflow_amharic', 'new']
+    const result = await runWithTenantContext(leadCompanyId, () =>
+      tenantDb.query(
+        { tenantId: leadCompanyId, isServiceAccount: true },
+        `INSERT INTO crm_leads (company_id, first_name, last_name, email, phone, company, role, service_interest, message, source, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         RETURNING id`,
+        [leadCompanyId, firstName || 'Lead', lastName, email, phone || null, company || null, whoYouAre || null, service || null, message || null, 'public_contact_form', 'new']
+      )
     );
 
     res.json({ success: true, message: 'Lead captured successfully', id: result.rows[0].id });

@@ -23,6 +23,7 @@ import json
 import os
 import random
 import re
+import secrets
 import math
 import tempfile
 import time
@@ -299,14 +300,14 @@ def get_http_client(provider: str = "default", timeout: float = 30.0) -> httpx.A
 
 
 async def cleanup_old_audio():
-    """Delete TTS cache files older than 7 days to prevent disk exhaustion."""
+    """Delete TTS cache files older than 24 hours to prevent disk exhaustion and stale audio retention (A10)."""
     while True:
         try:
             now = time.time()
             if os.path.exists(AUDIO_DIR):
                 for fname in os.listdir(AUDIO_DIR):
                     fpath = os.path.join(AUDIO_DIR, fname)
-                    if os.path.isfile(fpath) and os.path.getmtime(fpath) < (now - 7 * 86400):
+                    if os.path.isfile(fpath) and os.path.getmtime(fpath) < (now - 86400):
                         os.unlink(fpath)
                         logger.info("cleaned_old_tts_cache", fname=fname)
         except Exception as e:
@@ -478,7 +479,15 @@ async def lifespan(app: FastAPI):
         await redis_client.close()
 
 
-app = FastAPI(title="Markova Orchestrator", version="2.0.0", lifespan=lifespan)
+IS_PROD = os.getenv("ENVIRONMENT", os.getenv("NODE_ENV", "development")).lower() == "production"
+app = FastAPI(
+    title="Markova Orchestrator",
+    version="2.0.0",
+    lifespan=lifespan,
+    docs_url=None if IS_PROD else "/docs",
+    redoc_url=None if IS_PROD else "/redoc",
+    openapi_url=None if IS_PROD else "/openapi.json",
+)
 
 from fastapi.middleware.cors import CORSMiddleware
 default_orchestrator_origins = [
@@ -517,6 +526,45 @@ async def _bind_verified_tenant_rls_context(request: Request, call_next):
     finally:
         current_tenant_var.reset(token)
 
+
+@app.middleware("http")
+async def _edge_guard_middleware(request: Request, call_next):
+    """In production, fail closed unless route is public carrier/health/audio or passes internal HMAC (A3)."""
+    is_prod_now = os.getenv("ENVIRONMENT", os.getenv("NODE_ENV", "development")).lower() == "production"
+    if is_prod_now:
+        path = request.url.path or "/"
+        public_exact = {"/", "/health", "/health/detailed", "/metrics"}
+        public_prefixes = ("/incoming-call", "/handle-input", "/stream-response", "/sip-response", "/twilio/", "/audio/", "/ws/")
+        if path not in public_exact and not path.startswith(public_prefixes):
+            from starlette.routing import Match
+            from fastapi import HTTPException as _FastAPIHTTPException
+            from fastapi.responses import JSONResponse
+            from internal_auth import verify_internal_request
+
+            route_matched = any(route.matches(request.scope)[0] == Match.FULL for route in app.router.routes)
+            if route_matched:
+                try:
+                    verify_internal_request(request)
+                except _FastAPIHTTPException as exc:
+                    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+    return await call_next(request)
+
+
+@app.middleware("http")
+async def _security_headers(request: Request, call_next):
+    resp = await call_next(request)
+    resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains; preload"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Permissions-Policy"] = "geolocation=(), camera=(), microphone=(), payment=()"
+    resp.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+    if (request.url.path or "").startswith("/audio/"):
+        resp.headers["Content-Disposition"] = "inline"
+    else:
+        resp.headers["Cache-Control"] = "no-store"
+    return resp
+
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -532,10 +580,6 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 # Phase 10.3: Campaign Engine
 from campaigns import router as campaigns_router
 app.include_router(campaigns_router)
-
-# Phase 6: Real-Time Streaming Voice
-from media_stream import router as media_stream_router
-app.include_router(media_stream_router)
 
 if OTEL_AVAILABLE:
     otlp_endpoint = os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
@@ -574,7 +618,6 @@ async def root():
         "service": "markova-orchestrator",
         "version": "2.0.0",
         "health": "/health",
-        "docs": "/docs",
     }
 
 
@@ -606,10 +649,14 @@ async def health():
 
 @app.get("/metrics")
 async def metrics(request: Request):
-    secret = os.getenv("PROMETHEUS_SCRAPE_SECRET")
+    is_prod_now = os.getenv("ENVIRONMENT", os.getenv("NODE_ENV", "development")).lower() == "production"
+    secret = (os.getenv("PROMETHEUS_SCRAPE_SECRET") or "").strip()
+    if is_prod_now and not secret:
+        return PlainTextResponse("Not Found", status_code=404)
     if secret:
         auth = request.headers.get("Authorization", "")
-        if auth != f"Bearer {secret}":
+        expected = f"Bearer {secret}"
+        if len(auth) != len(expected) or not hmac.compare_digest(auth, expected):
             return PlainTextResponse("Unauthorized", status_code=401)
             
     if not PROMETHEUS_AVAILABLE:
@@ -1764,10 +1811,15 @@ async def delete_conversation_state(call_sid: str):
 async def get_audio_url_for_text(company_id: str, provider: str, voice_id: str, text: str, api_key: str, request: Optional[Request] = None, emotion: str = "NEUTRAL") -> Optional[str]:
     """Generates audio via TTS adapter and returns the static URL to serve it, validating file size to prevent playing corrupt audio."""
     try:
+        from internal_auth import get_service_auth_secret
         base_url = str(request.base_url).rstrip('/') if request else os.getenv("ORCHESTRATOR_PUBLIC_URL", "http://localhost:6000").rstrip('/')
-        # Include company_id in cache key to prevent cross-tenant audio collisions
+        # Keyed HMAC-SHA256 prevents deterministic guessing of tenant audio URLs (A10)
         _cache_key_input = f"{company_id}_{provider}_{voice_id}_{text}_{emotion}"
-        text_hash = hashlib.sha256(_cache_key_input.encode('utf-8')).hexdigest()[:16]
+        text_hash = hmac.new(
+            get_service_auth_secret().encode("utf-8"),
+            _cache_key_input.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()[:32]
         filename = f"tts_{text_hash}.wav"
         filepath = os.path.join(AUDIO_DIR, filename)
 
@@ -2061,6 +2113,13 @@ async def _verify_ws_tenant_jwt(token: str) -> Dict[str, Any]:
 
 @app.websocket("/ws/flow-monitor/{company_id}")
 async def websocket_endpoint(websocket: WebSocket, company_id: str):
+    origin = websocket.headers.get("origin")
+    is_prod_now = os.getenv("ENVIRONMENT", os.getenv("NODE_ENV", "development")).lower() == "production"
+    if origin and origin not in allowed_orch_origins and (
+        is_prod_now or not _re.match(r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$", origin)
+    ):
+        await websocket.close(code=4403)
+        return
     token = websocket.query_params.get("token") or websocket.query_params.get("access_token")
     if not token or len(token.split(".")) != 3:
         await websocket.close(code=4401)
@@ -2090,13 +2149,13 @@ async def websocket_endpoint(websocket: WebSocket, company_id: str):
 
 
 
-@app.get("/health")
-async def health():
-    return {"status": "OK", "service": "orchestrator", "version": "2.0.0"}
-
-
 @app.get("/health/detailed")
-async def health_detailed():
+async def health_detailed(request: Request):
+    from internal_auth import verify_internal_request
+    try:
+        verify_internal_request(request)
+    except HTTPException as exc:
+        raise HTTPException(status_code=404, detail="Not Found") from exc
     checks = {
         "database": "ok",
         "redis": "ok",
@@ -3820,30 +3879,8 @@ async def _generate_and_save_call_summary(company_id: str, call_id: str, message
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _tenant_id(request: Request) -> str:
-    from internal_auth import verify_internal_request
-    company_id = (request.headers.get("x-company-id") or request.headers.get("x-tenant-id") or "").strip()
-    auth_header = (request.headers.get("Authorization") or "").strip()
-
-    if auth_header == "Bearer demo-token":
-        is_local_dev = (
-            os.getenv("NODE_ENV", "").lower() == "development"
-            and os.getenv("ENABLE_DEMO_AUTH", "false").lower() == "true"
-        )
-        if not is_local_dev:
-            raise HTTPException(status_code=401, detail="Demo authentication is disabled")
-        return "00000000-0000-0000-0000-000000000000"
-
-    if not company_id:
-        raise HTTPException(status_code=401, detail="x-company-id header required")
-    try:
-        normalized_cid = str(uuid.UUID(company_id))
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="Invalid company_id UUID") from exc
-
-    verify_internal_request(request, expected_company_id=normalized_cid)
-    from tenant_db import set_current_tenant
-    set_current_tenant(normalized_cid)
-    return normalized_cid
+    from internal_auth import require_verified_tenant
+    return require_verified_tenant(request)
 
 
 def _serialize_call(r) -> dict:
@@ -4834,11 +4871,12 @@ async def create_test_call(agent_id: str, request: Request):
         if not config:
             config = dict(agent_row)
 
-    session_id = str(uuid.uuid4())
+    session_id = secrets.token_urlsafe(32)
     test_sessions[session_id] = {
         "agent_id": agent_id,
         "config": config,
-        "company_id": company_id
+        "company_id": company_id,
+        "created_at": time.time(),
     }
     
     return {"session_id": session_id}
@@ -4853,9 +4891,21 @@ _NOISE_FILTER_SET = {
 
 @app.websocket("/ws/agent-test/{session_id}")
 async def agent_test_ws(websocket: WebSocket, session_id: str):
+    origin = websocket.headers.get("origin")
+    is_prod_now = os.getenv("ENVIRONMENT", os.getenv("NODE_ENV", "development")).lower() == "production"
+    if origin and origin not in allowed_orch_origins and (
+        is_prod_now or not _re.match(r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$", origin)
+    ):
+        await websocket.close(code=4403, reason="Forbidden origin")
+        return
     session_data = test_sessions.get(session_id)
     if not session_data:
         await websocket.close(code=4004, reason="Session not found")
+        return
+    created_at = float(session_data.get("created_at") or 0)
+    if created_at <= 0 or (time.time() - created_at) > 120:
+        test_sessions.pop(session_id, None)
+        await websocket.close(code=4004, reason="Session expired")
         return
         
     company_id = session_data.get("company_id") or "sandbox"

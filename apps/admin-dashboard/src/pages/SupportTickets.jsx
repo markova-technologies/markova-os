@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Search, Filter, MessageSquare, Clock, User, AlertCircle, CheckCircle2, ChevronRight, X, Send, Building2 } from 'lucide-react';
+import { API_BASE, getAdminToken } from '../config/api';
 
 export default function SupportTickets() {
   const [tickets, setTickets] = useState([]);
@@ -18,8 +19,11 @@ export default function SupportTickets() {
   const fetchTickets = async () => {
     setIsLoading(true);
     try {
-      // Mocking /api/admin/tickets endpoint
-      const res = await axios.get('http://localhost:8000/api/admin/tickets').catch(() => ({
+      const token = getAdminToken();
+      const res = await axios.get(`${API_BASE}/v1/admin/tickets`, {
+        withCredentials: false,
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      }).catch(() => ({
         data: {
           tickets: [
             { id: 'TKT-1042', subject: 'API Rate Limits Exceeded', tenant: 'Acme Corp', status: 'open', priority: 'high', created: '2 hours ago', unread: true,

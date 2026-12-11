@@ -8,6 +8,7 @@ import { createClient, RedisClientType } from 'redis';
 @Injectable()
 export class RateLimiterService {
   private redisClient: RedisClientType;
+  private localFallbackBuckets = new Map<string, { count: number; resetAt: number }>();
 
   // Per-plan request limits (requests per minute)
   private readonly PLAN_LIMITS: Record<string, number> = {
@@ -37,11 +38,29 @@ export class RateLimiterService {
       );
   }
 
+  private checkInMemoryFallback(tenantId: string, limit: number): boolean {
+    const now = Date.now();
+    const bucket = this.localFallbackBuckets.get(tenantId);
+    if (!bucket || now >= bucket.resetAt) {
+      if (this.localFallbackBuckets.size > 10000) {
+        this.localFallbackBuckets.clear();
+      }
+      this.localFallbackBuckets.set(tenantId, { count: 1, resetAt: now + 60_000 });
+      return 1 > limit;
+    }
+    bucket.count += 1;
+    return bucket.count > limit;
+  }
+
   /**
    * Returns true if the tenant has exceeded their plan's rate limit.
-   * Silently fails open (returns false) if Redis is unavailable.
+   * Uses a fail-closed per-process in-memory token bucket if Redis/Valkey is unavailable (INSA-GAP-05).
    */
   async isRateLimited(tenantId: string, plan = 'starter'): Promise<boolean> {
+    const limit = this.PLAN_LIMITS[plan] ?? this.PLAN_LIMITS.starter;
+    if (!this.redisClient.isReady) {
+      return this.checkInMemoryFallback(tenantId, limit);
+    }
     try {
       const rateLimitKey = `rate_limit:${tenantId}`;
       const multi = this.redisClient.multi();
@@ -50,11 +69,10 @@ export class RateLimiterService {
       const results = await multi.exec();
 
       const requests = (results?.[0] as unknown as number) ?? 1;
-      const limit = this.PLAN_LIMITS[plan] ?? this.PLAN_LIMITS.starter;
       return requests > limit;
     } catch (err: any) {
-      console.error('Rate limit checking failed:', err?.message || err);
-      return false; // Fail open to prevent service denial
+      console.error('Rate limit checking failed, falling back to in-memory limiter:', err?.message || err);
+      return this.checkInMemoryFallback(tenantId, limit);
     }
   }
 }

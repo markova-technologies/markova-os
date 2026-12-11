@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { motion } from 'framer-motion';
 import { IoMail, IoLockClosed, IoShieldCheckmark, IoAlertCircle, IoArrowForward } from 'react-icons/io5';
+import { API_BASE, setAdminToken } from '../config/api';
 
 export default function Login({ onLogin }) {
   const [email, setEmail] = useState('');
@@ -8,8 +9,6 @@ export default function Login({ onLogin }) {
   const [totpCode, setTotpCode] = useState('');
   const [error, setError] = useState(null);
   const [loading, setLoading] = useState(false);
-
-  const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -25,6 +24,7 @@ export default function Login({ onLogin }) {
       // P0-AUTH-001 / P0-DEF-022: Authenticate strictly against platform_admins with TOTP MFA
       const response = await fetch(`${API_BASE}/v1/auth/admin/login`, {
         method: 'POST',
+        credentials: 'omit',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email: email.trim(),
@@ -45,7 +45,7 @@ export default function Login({ onLogin }) {
         throw new Error('Access Denied: Platform operator privileges required.');
       }
 
-      localStorage.setItem('admin_token', data.token);
+      setAdminToken(data.token);
       localStorage.setItem('admin_user', JSON.stringify(user));
       onLogin(user);
     } catch (err) {

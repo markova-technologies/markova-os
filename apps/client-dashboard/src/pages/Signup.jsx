@@ -56,16 +56,32 @@ const Signup = ({ onBackToLogin, onLogin }) => {
     setError('')
 
     try {
-      await registerRequest({
+      const regRes = await registerRequest({
         name: formData.name,
         companyName: formData.company,
         email: formData.email,
         password: formData.password
       })
 
-      // Registration returns the user; sign in immediately to start onboarding.
+      if (regRes?.data?.emailConfirmationRequired) {
+        setSuccess(true)
+        return
+      }
+
+      if (regRes?.data?.token) {
+        tokenStore.set(regRes.data.token)
+        localStorage.setItem('user', JSON.stringify(regRes.data.user))
+        if (onLogin) {
+          onLogin(regRes.data.user)
+        } else {
+          setSuccess(true)
+        }
+        return
+      }
+
+      // Registration created user without active session; sign in immediately to start onboarding.
       const { data } = await loginRequest(formData.email, formData.password)
-      tokenStore.set(data.token, data.refreshToken)
+      tokenStore.set(data.token)
       localStorage.setItem('user', JSON.stringify(data.user))
 
       if (onLogin) {

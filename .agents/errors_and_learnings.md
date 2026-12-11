@@ -4,6 +4,33 @@ This document serves as a persistent memory of my past mistakes, bugs, and perfo
 
 ## Log Entries
 
+### [2026-12-11] Stage 3 Supply Chain (`bcrypt@^6.0.0` / `tar`), Linux `npm ci` & `Profile B 35/35` Learnings
+- **Error/Problem:**
+  1. **`tar <=8.0.1` High CVE & `bcrypt@5.1.1` `@mapbox/node-pre-gyp` Breakage on Linux `npm ci`:** Linux `npm audit --omit=dev --audit-level=high` flagged 22 high CVEs in pinned `tar@^7.5.24` (`@mapbox/node-pre-gyp@1.0.11` under `bcrypt@5.1.1`). Bumping `"tar": "^8.1.5"` fixed the CVE, **but** `@mapbox/node-pre-gyp@1.0.11` uses the legacy `tar@6` stream API and crashed Linux `npm ci` inside `node:24-slim` (`TypeError: extract needs input or file`).
+  2. **PowerShell `Invoke-WebRequest` Hang & `$LASTEXITCODE` Reset in Pipeline Failure Handlers:** In Windows PowerShell 5.1, `Invoke-WebRequest` without `-UseBasicParsing` hung indefinitely waiting on MSHTML initialization; additionally, `if ($LASTEXITCODE -ne 0) { docker compose ... logs ...; exit $LASTEXITCODE }` masked the failing test exit code because `docker compose logs` overwrote `$LASTEXITCODE` to `0`.
+  3. **`ADV-17`/`19`/`20`/`21` Test Contract Alignment:** Initial Stage 3 assertions probed non-existent `/api-json` (`401`) instead of `/openapi.yaml` & `/v1/openapi.yaml` (`404`), queried non-existent `public.leads` instead of `public.crm_leads` (with `firstName`/`lastName`/`message`), looked for `key` instead of `api_key` returned by `POST /api/tenant/keys`, and reused an `httpx.Client` cookie jar before `ADV-21` body-only refresh test (`403`).
+- **How it Happened:**
+  - `bcrypt@5.1.1` pulled obsolete `@mapbox/node-pre-gyp@1.0.11`; PowerShell 5.1 defaults `Invoke-WebRequest` to IE DOM parsing; and new adversarial tests hadn't yet run live against the built containers until Docker ran on `D:\DockerWSL`.
+- **Lesson Learned & Remediations Applied:**
+  1. Upgraded `bcrypt` to `^6.0.0` in `services/auth-service/package.json` (`node-addon-api` + `node-gyp-build` only) and dropped all `"tar"` overrides (`node-tar=0`), passing `npm audit --omit=dev --audit-level=high` across root + all 7 workspaces, clean Linux `npm ci`, and both Linux Vite builds (`client-dashboard` & `admin-dashboard`) inside `node:24-slim`.
+  2. Always capture `$rc = $LASTEXITCODE` before running diagnostic log commands, and always pass `-UseBasicParsing` (or use `python`/native binaries) in Windows PowerShell 5.1.
+  3. Fixed `ADV-17`/`19`/`20`/`21` test assertions (`clear()` cookie jar before body-only test, `public.crm_leads`, `api_key`, `/openapi.yaml`), passing **`35/35` live Profile B gates (`12/12` `run_live_profile_b_tests.py` + `23/23` `run_stage2_adversarial_audit.py`)**, followed by full `markova-sec` teardown and `0` Playwright CSP violations.
+
+### [2026-12-07] Stage 3 Implementation Learnings (Vite Dead-Code Stripping, `authLimiter` vs Test Bursts, Docker Desktop Session Lifetime)
+- **Error/Problem:**
+  1. **Leaked `demo-token-` String in Production `client-dashboard` Bundle:** Even after gating `DEMO_ENABLED = import.meta.env.VITE_ENABLE_DEMO === 'true'` and removing UI demo triggers, `Select-String` on `apps/client-dashboard/dist/assets/*.js` flagged `demo-token-` in `workspaceLogin` (`apps/client-dashboard/src/api/client.js:2378`).
+  2. **Playwright CSP Verification & Google Fonts:** Initial `client-dashboard` + `admin-dashboard` builds import `https://fonts.googleapis.com` in CSS (`index.css`, `Landing.css`), and test orchestration needed offline font interception while preserving real `securitypolicyviolation` checks.
+  3. **Test Ordering Under `authLimiter` (20/min) & `contactLimiter` (5/hr):** Running `ADV-18` and `ADV-23` brute-force bursts before `ADV-21` cookie/CSRF checks would risk hitting `authLimiter`'s `max: 20` per `60s` socket-IP window during legitimate test steps, and hitting `/api/contact` 6+ times in `ADV-19` would lock `127.0.0.1` for 1 hour across retries.
+  4. **Docker Desktop Process Termination Across Commands:** Launching `Docker Desktop.exe` from a non-interactive agent command briefy brought up the engine (`Server Version: 29.9.3`), then WSL `docker-desktop` returned to `Stopped` as soon as the spawning command exited (`open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified`).
+- **How it Happened:**
+  - `workspaceLogin`'s catch fallback still used `isDemoMode() || !err.response || email === 'demo@markova.et'` without checking `import.meta.env.VITE_ENABLE_DEMO === 'true'`, so Rollup couldn't dead-code-strip the branch and also risked network-error fake logins in prod.
+  - Non-interactive agent shells clean up spawned GUI/WSL child processes on command exit unless Docker Desktop is already running in the user desktop session.
+- **Lesson Learned & Remediations Applied:**
+  1. Guarded `workspaceLogin` fallback strictly behind `import.meta.env.VITE_ENABLE_DEMO === 'true'` in `client.js`, confirming `0` matches of `MarkovaDemo2026|demo-token` across `apps/client-dashboard/dist/assets/*.js`.
+  2. Verified `0` CSP violations across `/` and `/login` for both `client-dashboard` and `admin-dashboard` via `scripts/security/check_frontend_csp.js`.
+  3. Verified Gateway routes before writing `ADV-15..23` (`/v1/billing/webhooks/:provider`, `POST /v1/campaigns`, `main.get_audio_url_for_text`), checked `RateLimit-Limit: 5` headers instead of exhausting hourly `/api/contact` quota, and ordered `ADV-21` before `ADV-18`/`ADV-23` brute-force bursts.
+  4. Halted before Phase B1/B4 live Docker execution so the user can start Docker Desktop in their desktop session cleanly (`C:` at `1.71 GB` free, `D:` at `20.48 GB` free with `D:\DockerWSL`).
+
 ### [2026-12-02] Stage 2.1 Forensic Audit Delta Remediations (`SH-01`..`SH-03` & `BUG-01`..`BUG-03`)
 - **Error/Problem:**
   1. **Gateway Case-Sensitivity & Multi-Slash Bypass (`SH-01`):** NestJS/Express routers match paths case-insensitively (`caseSensitive: false`) and collapse repeated slashes, while `AuthMiddleware` checked raw `req.path` with case-sensitive `.startsWith('/v1/') || .startsWith('/api/')` and `.startsWith('/v1/admin')` — allowing `/API/tools`, `/V1/agents/:id`, `//api/tools`, `/V1/admin/companies`, and `/api/agents/:id/test-call` to skip RBAC, Cloudflare ZTNA, or the `live` sandbox guard.

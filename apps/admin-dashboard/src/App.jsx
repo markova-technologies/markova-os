@@ -23,6 +23,7 @@ import ErrorBoundary from './components/ErrorBoundary';
 import AIAssistant from './components/AIAssistant';
 
 import Login from './pages/Login';
+import { getAdminToken } from './config/api';
 
 function AdminShell() {
   const [showSidebar, setShowSidebar] = React.useState(false);
@@ -51,7 +52,7 @@ function SettingsWithMenu() {
 
 function App() {
   const [isAuthenticated, setIsAuthenticated] = React.useState(() => {
-    return !!localStorage.getItem('admin_token');
+    return Boolean(getAdminToken());
   });
 
   const handleLogin = (user) => {

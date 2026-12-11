@@ -5,6 +5,8 @@
 // There is no dashboard-wide polling endpoint, so when the socket is down we
 // stay quiet rather than inventing activity.
 
+import { tokenStore } from '../api/client'
+
 const RECONNECT_BASE_MS = 2000
 const RECONNECT_MAX_MS = 30000
 
@@ -33,7 +35,7 @@ class RealTimeService {
 
   connect() {
     const companyId = this.companyId()
-    const token = localStorage.getItem('token')
+    const token = tokenStore.get()
     if (!companyId || !token || this.ws) return
 
     this.intentionallyClosed = false

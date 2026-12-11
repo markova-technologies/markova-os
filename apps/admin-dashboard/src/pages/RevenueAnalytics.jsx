@@ -3,6 +3,7 @@ import axios from 'axios';
 import { motion } from 'framer-motion';
 import { AreaChart, Area, BarChart, Bar, PieChart, Pie, Cell, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer, Legend } from 'recharts';
 import { DollarSign, TrendingUp, Users, ArrowUpRight, ArrowDownRight, Download } from 'lucide-react';
+import { API_BASE, getAdminToken } from '../config/api';
 
 export default function RevenueAnalytics() {
   const [revenueData, setRevenueData] = useState(null);
@@ -17,9 +18,10 @@ export default function RevenueAnalytics() {
     setIsLoading(true);
     setError(null);
     try {
+      const token = getAdminToken();
       const res = await axios.get(
-        `${import.meta.env.VITE_API_URL || 'http://localhost:8000'}/api/admin/revenue`,
-        { headers: { Authorization: `Bearer ${localStorage.getItem('admin_token')}` } }
+        `${API_BASE}/v1/admin/revenue`,
+        { withCredentials: false, headers: token ? { Authorization: `Bearer ${token}` } : {} }
       );
       setRevenueData(res.data);
     } catch (err) {

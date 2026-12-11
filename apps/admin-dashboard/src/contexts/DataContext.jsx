@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useMemo } from 'react';
 import { useSocket } from './SocketContext';
+import { API_BASE, adminFetch, clearAdminToken, getAdminToken } from '../config/api';
 
 const DataContext = createContext();
 
@@ -25,21 +26,10 @@ const DataProvider = ({ children }) => {
     });
     const [loading, setLoading] = useState(true);
 
-    const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
-
     const fetchWithAuth = async (url, options = {}) => {
-        const token = localStorage.getItem('admin_token');
-        const headers = {
-            'Content-Type': 'application/json',
-            ...options.headers,
-        };
-        if (token) {
-            headers['Authorization'] = `Bearer ${token}`;
-        }
-        const res = await fetch(url, { ...options, headers });
+        const res = await adminFetch(url, options);
         if (res.status === 401 || res.status === 403) {
-            localStorage.removeItem('admin_token');
-            localStorage.removeItem('admin_user');
+            clearAdminToken();
             window.location.href = '/login';
             throw new Error('Unauthorized');
         }
@@ -48,6 +38,10 @@ const DataProvider = ({ children }) => {
 
     // Fetch initial data
     useEffect(() => {
+        if (!getAdminToken()) {
+            setLoading(false);
+            return;
+        }
         const fetchData = async () => {
             try {
                 setLoading(true);

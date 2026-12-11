@@ -18,8 +18,10 @@ All tenant third-party credentials (AI provider keys, telephony credentials, web
 
 ### 1.2 Credentials, Passwords & Session Tokens
 - **User & Operator Passwords:** Hashed with `bcrypt` (`cost = 12`) in `services/auth-service/server.js` and `scripts/bootstrap-platform-admin.js`.
-- **Refresh Tokens & Invitations:** Stored strictly as `SHA-256` hex digests (`sessions.refresh_token_hash`, `invitations.token_hash` — migration `024_unified_hybrid_identity.sql`), never plaintext. Refresh tokens rotate on every use with family-ID replay theft revocation.
-- **Tenant API Keys (`mk_live_*` / `mk_test_*`):** Stored strictly as `SHA-256` digests (`tenant_api_keys.key_hash`).
+- **Refresh Tokens & Invitations:** Stored strictly as `SHA-256` hex digests (`sessions.refresh_token_hash`, `invitations.token_hash` — migration `024_unified_hybrid_identity.sql`), never plaintext. Refresh tokens rotate on every use with family-ID replay theft revocation. In Cloud SaaS mode (`ALLOW_BODY_REFRESH=false`), refresh tokens are issued exclusively in `HttpOnly; Secure; SameSite=Strict` cookies (`__Secure-markova_rt`, `Path=/v1/auth`) paired with explicit `Origin` + `x-markova-csrf: 1` validation (`services/auth-service/server.js`). Access tokens and operator tokens stay in JavaScript memory (`apps/client-dashboard`, `apps/admin-dashboard`), never in `localStorage`.
+- **Tenant API Keys (`mk_live_*` / `mk_test_*`):** Stored strictly as `SHA-256` digests (`tenant_api_keys.key_hash`) with explicit least-privilege permission arrays (`tenant_api_keys.permissions`, migration `028_stage3_hardening.sql`).
+- **Billing Webhooks (`services/tenant-service/server.js`):** Verified over raw HTTP body bytes (`req.rawBody`) using constant-time `HMAC-SHA256`, a strict `300s` timestamp replay window (`stripe-signature` `t=` or `x-billing-timestamp`), and fail-closed Valkey idempotency (`SET billing_evt:<provider>:<event_id> NX EX 86400`).
+- **Synthesized Audio URLs (`services/orchestrator/main.py`):** Cached audio filenames use keyed `HMAC-SHA256` digests (never unkeyed predictable hashes) and expire after 24 hours.
 
 ### 1.3 Infrastructure Storage Encryption
 - **Cloud SaaS Deployment:** Managed PostgreSQL disk encryption provided by cloud database host (AES-256 volume encryption).
@@ -29,7 +31,7 @@ All tenant third-party credentials (AI provider keys, telephony credentials, web
 
 ## 2. Data in Transit
 
-- **External Web & API Traffic:** HTTPS / TLS 1.3 enforced at edge reverse proxy (Cloudflare / Nginx / Caddy) with `Strict-Transport-Security: max-age=31536000; includeSubDomains; preload` (`services/api-gateway/src/main.ts`).
+- **External Web & API Traffic:** HTTPS / TLS 1.3 enforced at edge reverse proxy (Cloudflare / Nginx / Vercel) with `Strict-Transport-Security`, strict `CSP`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `Permissions-Policy` across both dashboards (`apps/*/vercel.json`), `api-gateway` (`services/api-gateway/src/main.ts`), and `orchestrator` (`services/orchestrator/main.py` `_security_headers`, with `/docs`, `/openapi.json`, `/redoc`, and unauthenticated `/metrics` disabled in production and non-carrier paths protected by `_edge_guard_middleware`).
 - **Edge-to-Origin:** Cloudflare Authenticated Origin Pulls (mTLS) between edge and `api-gateway` / `orchestrator` in Cloud SaaS mode.
 - **FreeSWITCH / SIP Voice Transport (Option A):** Bidirectional `WSS` (`mod_audio_fork`) over TLS 1.3 with per-call `HMAC-SHA256` authentication and 60-second replay window (`infrastructure/telephony/freeswitch/config/scripts/ai_agent_handler.lua` & `services/orchestrator/main.py:/ws/fs-stream/{call_uuid}`).
 - **Internal Service-to-Service Mesh:** All 7 V1 services run on private non-public networking (`internal: true` Docker mesh or Render Private Services) AND enforce fail-closed `HMAC-SHA256` (`x-service-auth` & `x-gateway-sig`) using `SERVICE_AUTH_SECRET` (`>= 32` chars, 60-second replay window, dual-key rotation via `SERVICE_AUTH_SECRET_PREVIOUS`).

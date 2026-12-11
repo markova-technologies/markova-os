@@ -1,0 +1,209 @@
+# Markova OS — Isolated INSA Audit Environment Render Blueprint (Stage 3 / C2)
+# - Separate audit environment (`markova-audit-*`), synthetic test data ONLY, zero production customer data.
+# - Internal services (`pserv`) have zero public `*.onrender.com` URLs; gateway connects via Render private mesh.
+# - Playground (`ai call center/`) is intentionally omitted from the audit scope.
+# - Shared Env Group: markova-audit-core
+#   Must contain:
+#     - DATABASE_URL (pointing at `markova_app` via audit Supabase `:6543` transaction pooler)
+#     - MIGRATION_DATABASE_URL (direct `:5432` admin URL for one-off migration runs ONLY, never set on runtime services unless migrating)
+#     - REDIS_URL, SERVICE_AUTH_SECRET, TELEPHONY_WEBHOOK_SECRET, VAULT_MASTER_KEY
+#     - CLOUDFLARE_ACCESS_AUD, CLOUDFLARE_TEAM_DOMAIN (or CLOUDFLARE_ACCESS_JWKS_URI)
+
+services:
+  # ── Public Edge: Audit API Gateway ───────────────────────────────────────────
+  - type: web
+    name: markova-audit-api-gateway
+    env: docker
+    plan: starter
+    region: ohio
+    branch: feat/markova-os-v1-insa-stage3
+    dockerfilePath: services/api-gateway/Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - fromGroup: markova-audit-core
+      - key: NODE_ENV
+        value: production
+      - key: AUDIT_ENV
+        value: "true"
+      - key: PORT
+        value: 8000
+      - key: ENABLE_DEMO_AUTH
+        value: "false"
+      - key: ENABLE_PUBLIC_DOCS
+        value: "false"
+      - key: TRUST_PROXY_HOPS
+        value: "2"
+      - key: CF_ACCESS_ENFORCED
+        value: "true"
+      - key: ALLOWED_ORIGINS
+        value: https://audit-app.markova.tech,https://audit-admin.markova.tech
+      - key: AUTH_SERVICE_URL
+        value: http://markova-audit-auth-service:5001
+      - key: TENANT_SERVICE_URL
+        value: http://markova-audit-tenant-service:5002
+      - key: AGENT_BUILDER_URL
+        value: http://markova-audit-agent-builder:5003
+      - key: TOOL_ENGINE_URL
+        value: http://markova-audit-tool-engine:5004
+      - key: KNOWLEDGE_SERVICE_URL
+        value: http://markova-audit-knowledge-service:5006
+      - key: ORCHESTRATOR_URL
+        value: http://markova-audit-orchestrator:10000
+
+  # ── Public Carrier Edge: Audit Voice Orchestrator ────────────────────────────
+  - type: web
+    name: markova-audit-orchestrator
+    env: docker
+    plan: starter
+    region: ohio
+    branch: feat/markova-os-v1-insa-stage3
+    dockerfilePath: services/orchestrator/Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - fromGroup: markova-audit-core
+      - key: ENVIRONMENT
+        value: production
+      - key: AUDIT_ENV
+        value: "true"
+      - key: PORT
+        value: 10000
+      - key: RUN_MIGRATIONS_ON_BOOT
+        value: "false"
+      - key: WEB_CONCURRENCY
+        value: 1
+      - key: DB_POOL_MIN_SIZE
+        value: 2
+      - key: DB_POOL_MAX_SIZE
+        value: 12
+      - key: TOOL_ENGINE_URL
+        value: http://markova-audit-tool-engine:5004
+      - key: KNOWLEDGE_SERVICE_URL
+        value: http://markova-audit-knowledge-service:5006
+      - key: TENANT_SERVICE_URL
+        value: http://markova-audit-tenant-service:5002
+      - key: ALLOWED_ORIGINS
+        value: https://audit-app.markova.tech,https://audit-admin.markova.tech
+      - key: ORCHESTRATOR_BASE_URL
+        value: https://audit-orchestrator.markova.tech
+      - key: PROMETHEUS_SCRAPE_SECRET
+        sync: false
+
+  # ── Private Mesh: Audit Auth Service ─────────────────────────────────────────
+  - type: pserv
+    name: markova-audit-auth-service
+    env: docker
+    plan: starter
+    region: ohio
+    branch: feat/markova-os-v1-insa-stage3
+    dockerfilePath: services/auth-service/Dockerfile
+    dockerContext: .
+    envVars:
+      - fromGroup: markova-audit-core
+      - key: NODE_ENV
+        value: production
+      - key: AUDIT_ENV
+        value: "true"
+      - key: PORT
+        value: 5001
+      - key: AUTH_MODE
+        value: hybrid
+      - key: ACCESS_TOKEN_TTL
+        value: 15m
+      - key: ALLOW_BODY_REFRESH
+        value: "false"
+      - key: COOKIE_DOMAIN
+        value: .markova.tech
+      - key: TRUST_PROXY_HOPS
+        value: "1"
+      - key: ALLOWED_ORIGINS
+        value: https://audit-app.markova.tech,https://audit-admin.markova.tech
+      - key: DB_POOL_MAX
+        value: 6
+      - key: JWT_PRIVATE_KEY_B64
+        sync: false
+
+  # ── Private Mesh: Audit Tenant & Billing Service ─────────────────────────────
+  - type: pserv
+    name: markova-audit-tenant-service
+    env: docker
+    plan: starter
+    region: ohio
+    branch: feat/markova-os-v1-insa-stage3
+    dockerfilePath: services/tenant-service/Dockerfile
+    dockerContext: .
+    envVars:
+      - fromGroup: markova-audit-core
+      - key: NODE_ENV
+        value: production
+      - key: AUDIT_ENV
+        value: "true"
+      - key: PORT
+        value: 5002
+      - key: DB_POOL_MAX
+        value: 4
+      - key: CONTACT_LEAD_COMPANY_ID
+        sync: false
+
+  # ── Private Mesh: Audit Agent Studio ─────────────────────────────────────────
+  - type: pserv
+    name: markova-audit-agent-builder
+    env: docker
+    plan: starter
+    region: ohio
+    branch: feat/markova-os-v1-insa-stage3
+    dockerfilePath: services/agent-builder/Dockerfile
+    dockerContext: .
+    envVars:
+      - fromGroup: markova-audit-core
+      - key: NODE_ENV
+        value: production
+      - key: AUDIT_ENV
+        value: "true"
+      - key: PORT
+        value: 5003
+      - key: DB_POOL_MAX
+        value: 4
+      - key: ORCHESTRATOR_URL
+        value: http://markova-audit-orchestrator:10000
+
+  # ── Private Mesh: Audit Outbound Webhook Sandbox ─────────────────────────────
+  - type: pserv
+    name: markova-audit-tool-engine
+    env: docker
+    plan: starter
+    region: ohio
+    branch: feat/markova-os-v1-insa-stage3
+    dockerfilePath: services/tool-engine/Dockerfile
+    dockerContext: .
+    envVars:
+      - fromGroup: markova-audit-core
+      - key: NODE_ENV
+        value: production
+      - key: AUDIT_ENV
+        value: "true"
+      - key: PORT
+        value: 5004
+      - key: DB_POOL_MAX
+        value: 4
+
+  # ── Private Mesh: Audit Document Parser & Hybrid pgvector RAG ────────────────
+  - type: pserv
+    name: markova-audit-knowledge-service
+    env: docker
+    plan: starter
+    region: ohio
+    branch: feat/markova-os-v1-insa-stage3
+    dockerfilePath: services/knowledge-service/Dockerfile
+    dockerContext: .
+    envVars:
+      - fromGroup: markova-audit-core
+      - key: ENVIRONMENT
+        value: production
+      - key: AUDIT_ENV
+        value: "true"
+      - key: PORT
+        value: 5006
+      - key: DB_POOL_MAX_SIZE
+        value: 6

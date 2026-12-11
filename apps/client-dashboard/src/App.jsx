@@ -35,7 +35,15 @@ const WorkspaceLogin = lazy(() => import('./pages/WorkspaceLogin'))
 const WorkspaceAcceptInvite = lazy(() => import('./pages/WorkspaceAcceptInvite'))
 const ImpersonateRedeem = lazy(() => import('./pages/ImpersonateRedeem'))
 
-import api, { getMe, login as loginRequest, logout as logoutRequest, tokenStore, isDemoMode } from './api/client'
+import {
+  getMe,
+  login as loginRequest,
+  logout as logoutRequest,
+  tokenStore,
+  isDemoMode,
+  exchangeSupabaseSession as apiExchangeSupabaseSession,
+  silentRefreshSession,
+} from './api/client'
 import { supabase } from './config/supabase'
 import { ROUTES } from './config/site'
 
@@ -59,6 +67,7 @@ function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(() => {
     return Boolean(tokenStore.get() || isDemoMode() || localStorage.getItem('user'))
   })
+  const [authBooting, setAuthBooting] = useState(() => !tokenStore.get() && !isDemoMode() && Boolean(localStorage.getItem('user')))
 
   const [user, setUser] = useState(() => {
     try {
@@ -83,15 +92,11 @@ function App() {
   useEffect(() => {
     let mounted = true
 
-    // Helper: Exchange Supabase ES256/HS256 OAuth token once for canonical Markova RS256 JWT (ADR-02 / F-22)
-    const exchangeSupabaseSession = async (session) => {
+    // Exchange Supabase OAuth/session token once for canonical Markova RS256 JWT + HttpOnly refresh cookie (ADR-02 / A8)
+    const exchangeSession = async (session) => {
       try {
-        const { data } = await api.post('/auth/exchange-supabase', {
-          supabaseAccessToken: session.access_token,
-        })
+        const { data } = await apiExchangeSupabaseSession(session.access_token)
         if (data?.token && mounted) {
-          tokenStore.set(data.token, data.refreshToken || null)
-          localStorage.setItem('user', JSON.stringify(data.user))
           setIsAuthenticated(true)
           setUser(data.user)
           return true
@@ -105,19 +110,11 @@ function App() {
     // 1. Subscribe to Supabase auth events (OAuth redirect, sign-in, token refresh)
     const { data: authListener } = supabase.auth.onAuthStateChange(async (event, session) => {
       if (!mounted) return
-      if (session?.access_token) {
-        const exchanged = await exchangeSupabaseSession(session)
-        if (!exchanged && mounted) {
-          const userData = {
-            id: session.user.id,
-            email: session.user.email,
-            name: session.user.user_metadata?.full_name || session.user.user_metadata?.name || session.user.email?.split('@')[0],
-            companyName: session.user.user_metadata?.companyName || 'Markova Enterprise',
-          }
-          localStorage.setItem('user', JSON.stringify(userData))
-          setUser(userData)
+      if (event === 'SIGNED_IN' && session?.access_token) {
+        const existingToken = tokenStore.get()
+        if (!existingToken || isDemoMode()) {
+          await exchangeSession(session)
         }
-
         // Clear OAuth hash fragment from browser URL address bar
         if (window.location.hash.includes('access_token')) {
           window.history.replaceState(null, '', window.location.pathname === '/' ? '/app' : window.location.pathname)
@@ -130,57 +127,69 @@ function App() {
       }
     })
 
-    // 2. Initial token & session verification
+    // 2. Initial session recovery (Supabase session -> Markova exchange, or silent HttpOnly cookie refresh)
     const verifyToken = async () => {
       try {
-        const { data: { session } } = await supabase.auth.getSession().catch(() => ({ data: {} }))
-        if (session?.access_token && mounted) {
-          const existingToken = tokenStore.get()
-          const isAlreadyMarkovaRs256 = existingToken && existingToken !== session.access_token && !existingToken.startsWith('demo-token')
-          if (!isAlreadyMarkovaRs256) {
-            await exchangeSupabaseSession(session)
+        try {
+          const { data: { session } } = await supabase.auth.getSession().catch(() => ({ data: {} }))
+          if (session?.access_token && mounted) {
+            const existingToken = tokenStore.get()
+            const isAlreadyMarkovaRs256 = existingToken && existingToken !== session.access_token && !isDemoMode()
+            if (!isAlreadyMarkovaRs256) {
+              await exchangeSession(session)
+            }
+            if (window.location.hash.includes('access_token')) {
+              window.history.replaceState(null, '', window.location.pathname === '/' ? '/app' : window.location.pathname)
+            }
+            return
           }
-          if (window.location.hash.includes('access_token')) {
-            window.history.replaceState(null, '', window.location.pathname === '/' ? '/app' : window.location.pathname)
+        } catch (err) {
+          console.warn('Supabase getSession check failed:', err)
+        }
+
+        if (isDemoMode()) {
+          try {
+            const saved = JSON.parse(localStorage.getItem('user') || 'null')
+            if (saved && mounted) {
+              setIsAuthenticated(true)
+              setUser(saved)
+              return
+            }
+          } catch {
+            // fall through
+          }
+        }
+
+        let token = tokenStore.get()
+        if (!token) {
+          token = await silentRefreshSession().catch(() => null)
+        }
+
+        if (!token) {
+          if (mounted && !isDemoMode()) {
+            localStorage.removeItem('user')
+            setIsAuthenticated(false)
+            setUser(null)
           }
           return
         }
-      } catch (err) {
-        console.warn('Supabase getSession check failed:', err)
-      }
 
-      // Local demo session (Vercel without API, or explicit demo login).
-      if (isDemoMode()) {
         try {
-          const saved = JSON.parse(localStorage.getItem('user') || 'null')
-          if (saved && mounted) {
+          const { data } = await getMe()
+          if (mounted) {
             setIsAuthenticated(true)
-            setUser(saved)
-            return
+            setUser(data)
+            localStorage.setItem('user', JSON.stringify(data))
           }
         } catch {
-          // fall through
+          tokenStore.clear()
+          if (mounted) {
+            setIsAuthenticated(false)
+            setUser(null)
+          }
         }
-      }
-
-      let token = tokenStore.get()
-
-      if (!token) return
-
-      try {
-        const { data } = await getMe()
-        if (mounted) {
-          setIsAuthenticated(true)
-          setUser(data)
-          localStorage.setItem('user', JSON.stringify(data))
-        }
-      } catch (err) {
-        // Token invalid or expired
-        tokenStore.clear()
-        if (mounted) {
-          setIsAuthenticated(false)
-          setUser(null)
-        }
+      } finally {
+        if (mounted) setAuthBooting(false)
       }
     }
 
@@ -191,6 +200,10 @@ function App() {
       authListener?.subscription?.unsubscribe()
     }
   }, [])
+
+  if (authBooting) {
+    return <PageLoadingFallback />
+  }
 
   const handleLogin = (userData) => {
     setIsAuthenticated(true)

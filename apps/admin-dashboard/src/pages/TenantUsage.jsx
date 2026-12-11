@@ -3,6 +3,7 @@ import axios from 'axios';
 import { motion } from 'framer-motion';
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer, Legend } from 'recharts';
 import { Building2, PhoneCall, Clock, CreditCard, ArrowUpRight, Search, Download } from 'lucide-react';
+import { API_BASE, getAdminToken } from '../config/api';
 
 export default function TenantUsage() {
   const [usageData, setUsageData] = useState([]);
@@ -17,8 +18,11 @@ export default function TenantUsage() {
   const fetchUsageData = async () => {
     setIsLoading(true);
     try {
-      // Mocking /api/tenant/all-usage response for now until backend endpoint exists
-      const res = await axios.get('http://localhost:8000/api/tenant/all-usage').catch(() => ({
+      const token = getAdminToken();
+      const res = await axios.get(`${API_BASE}/v1/admin/all-usage`, {
+        withCredentials: false,
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      }).catch(() => ({
         data: {
           tenants: [
             { id: '1', name: 'Acme Corp', industry: 'SaaS', users: 12, agents: 5, totalCalls: 4500, totalMinutes: 12450, cost: 373.50, status: 'active' },

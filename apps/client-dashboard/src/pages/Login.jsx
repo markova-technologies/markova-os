@@ -6,6 +6,7 @@ import {
   login as loginRequest,
   loginWithGoogle,
   tokenStore,
+  DEMO_ENABLED,
   DEMO_CREDENTIALS,
   DEMO_USER,
   enterDemoMode,
@@ -68,16 +69,17 @@ const Login = ({ onLogin }) => {
   }
 
   const handleDemoLogin = async () => {
+    if (!DEMO_ENABLED || !DEMO_CREDENTIALS || !DEMO_USER) return
     setDemoLoading(true)
     setError('')
     try {
       const { data } = await loginRequest(DEMO_CREDENTIALS.email, DEMO_CREDENTIALS.password)
-      tokenStore.set(data.token, data.refreshToken)
+      tokenStore.set(data.token)
       localStorage.setItem('user', JSON.stringify(data.user))
       localStorage.removeItem(DEMO_MODE_KEY)
       onLogin(data.user)
     } catch {
-      // API unreachable (e.g. Vercel without gateway) — local demo shell.
+      // API unreachable (e.g. dev mode without gateway) — local demo shell.
       enterDemoMode()
       onLogin(DEMO_USER)
     } finally {
@@ -257,21 +259,25 @@ const Login = ({ onLogin }) => {
                 </button>
               </form>
 
-              <div className="login-demo-divider" aria-hidden="true">
-                <span>OR</span>
-              </div>
+              {DEMO_ENABLED && (
+                <>
+                  <div className="login-demo-divider" aria-hidden="true">
+                    <span>OR</span>
+                  </div>
 
-              <button
-                type="button"
-                className="login-demo-button"
-                onClick={handleDemoLogin}
-                disabled={isLoading || demoLoading}
-              >
-                {demoLoading ? 'Opening demo…' : 'Developer Demo Login'}
-              </button>
-              <p className="login-demo-hint">
-                Instantly explore the system dashboard in demo mode.
-              </p>
+                  <button
+                    type="button"
+                    className="login-demo-button"
+                    onClick={handleDemoLogin}
+                    disabled={isLoading || demoLoading}
+                  >
+                    {demoLoading ? 'Opening demo…' : 'Developer Demo Login'}
+                  </button>
+                  <p className="login-demo-hint">
+                    Instantly explore the system dashboard in demo mode.
+                  </p>
+                </>
+              )}
 
               <div className="login-footer">
                 <p>

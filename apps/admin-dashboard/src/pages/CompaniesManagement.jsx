@@ -14,6 +14,7 @@ import {
 } from 'react-icons/io5';
 import Header from '../components/layout/Header';
 import { useData } from '../contexts/DataContext';
+import { API_BASE, adminFetch } from '../config/api';
 
 export default function CompaniesManagement() {
   const { clients: tenants = [], loading } = useData();
@@ -27,9 +28,6 @@ export default function CompaniesManagement() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [actionError, setActionError] = useState(null);
 
-  // Toggle suspension status state
-  const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
-
   const handleCreateCompany = async (e) => {
     e.preventDefault();
     if (!newCompanyName.trim()) return;
@@ -37,13 +35,8 @@ export default function CompaniesManagement() {
     setActionError(null);
 
     try {
-      const token = localStorage.getItem('admin_token');
-      const response = await fetch(`${API_BASE}/v1/admin/companies`, {
+      const response = await adminFetch('/v1/admin/companies', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
         body: JSON.stringify({
           name: newCompanyName,
           plan: newCompanyPlan
@@ -68,13 +61,8 @@ export default function CompaniesManagement() {
     if (!window.confirm(confirmMsg)) return;
 
     try {
-      const token = localStorage.getItem('admin_token');
-      const response = await fetch(`${API_BASE}/v1/admin/companies/${tenant.id}`, {
+      const response = await adminFetch(`/v1/admin/companies/${tenant.id}`, {
         method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
         body: JSON.stringify({ status: nextStatus })
       });
 
@@ -97,12 +85,8 @@ export default function CompaniesManagement() {
     }
 
     try {
-      const token = localStorage.getItem('admin_token');
-      const response = await fetch(`${API_BASE}/v1/admin/companies/${tenant.id}`, {
+      const response = await adminFetch(`/v1/admin/companies/${tenant.id}`, {
         method: 'DELETE',
-        headers: {
-          'Authorization': `Bearer ${token}`
-        }
       });
 
       if (!response.ok) {
@@ -125,13 +109,8 @@ export default function CompaniesManagement() {
     }
 
     try {
-      const token = localStorage.getItem('admin_token');
-      const response = await fetch(`${API_BASE}/v1/auth/admin/impersonate`, {
+      const response = await adminFetch('/v1/auth/admin/impersonate', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
         body: JSON.stringify({ targetCompanyId: tenant.id, reason: reason.trim() })
       });
 
@@ -143,7 +122,8 @@ export default function CompaniesManagement() {
       const data = await response.json();
       // P0-DEF-022 / F-22: Pass 60s single-use code via URL fragment (#) so it never leaks in Referer/logs
       // and is redeemed cleanly on the client-dashboard origin via POST /v1/auth/impersonation/redeem.
-      const clientUrl = (import.meta.env.VITE_CLIENT_DASHBOARD_URL || 'http://localhost:5173').replace(/\/+$/, '');
+      const defaultClient = import.meta.env.PROD ? 'https://app.markova.tech' : 'http://localhost:5173';
+      const clientUrl = (import.meta.env.VITE_CLIENT_DASHBOARD_URL || defaultClient).replace(/\/+$/, '');
       window.open(`${clientUrl}/auth/impersonate#code=${encodeURIComponent(data.code)}`, '_blank', 'noopener');
     } catch (err) {
       alert(err.message);

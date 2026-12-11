@@ -211,21 +211,28 @@ def main() -> int:
         assert r_login_b.status_code == 200, f"Tenant B login failed: {r_login_b.status_code} {r_login_b.text}"
         data_b = r_login_b.json()
         token_b = data_b["token"]
-        refresh_b1 = data_b["refreshToken"]
+        assert "refreshToken" not in data_b, "INSA-GAP-08 FAIL: Login JSON exposed refreshToken when ALLOW_BODY_REFRESH=false"
+        refresh_b1 = r_login_b.cookies.get("markova_rt") or r_login_b.cookies.get("__Secure-markova_rt")
+        assert refresh_b1, "INSA-GAP-08 FAIL: Login did not set HttpOnly markova_rt cookie"
+        client.cookies.clear()
 
         r_jwks = client.get("/v1/auth/.well-known/jwks.json")
         assert r_jwks.status_code == 200 and len(r_jwks.json().get("keys", [])) >= 1
 
         # Refresh token rotation & replay theft family revocation (SEC-TC-15)
-        r_ref1 = client.post("/v1/auth/refresh", json={"refreshToken": refresh_b1})
+        csrf_hdrs = {"x-markova-csrf": "1", "Origin": BASE_URL}
+        r_ref1 = client.post("/v1/auth/refresh", cookies={"markova_rt": refresh_b1}, headers=csrf_hdrs)
         assert r_ref1.status_code == 200, f"Refresh rotation failed: {r_ref1.status_code} {r_ref1.text}"
-        refresh_b2 = r_ref1.json()["refreshToken"]
-        assert refresh_b2 != refresh_b1
+        refresh_b2 = r_ref1.cookies.get("markova_rt") or r_ref1.cookies.get("__Secure-markova_rt")
+        client.cookies.clear()
+        assert refresh_b2 and refresh_b2 != refresh_b1
 
         # Replay old refresh_b1 -> MUST revoke entire session family!
-        r_replay = client.post("/v1/auth/refresh", json={"refreshToken": refresh_b1})
+        r_replay = client.post("/v1/auth/refresh", cookies={"markova_rt": refresh_b1}, headers=csrf_hdrs)
+        client.cookies.clear()
         assert r_replay.status_code == 401, f"SEC-TC-15 FAIL: Replayed refresh token returned {r_replay.status_code}"
-        r_family_dead = client.post("/v1/auth/refresh", json={"refreshToken": refresh_b2})
+        r_family_dead = client.post("/v1/auth/refresh", cookies={"markova_rt": refresh_b2}, headers=csrf_hdrs)
+        client.cookies.clear()
         assert r_family_dead.status_code == 401, "SEC-TC-15 FAIL: Session family survived refresh-token theft replay!"
 
         # <50ms Valkey logout revocation (SEC-TC-18)

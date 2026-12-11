@@ -1,7 +1,7 @@
 # Markova OS — Authoritative V1 7-Service Hexagonal Render Blueprint (ADR-01 / ADR-12)
 # - Public Edge Services: markova-api-gateway, markova-orchestrator (locked with Cloudflare Origin mTLS)
 # - Private Mesh Services (type: pserv): auth, tenant, agent-builder, tool-engine, knowledge (zero public URLs)
-# - Shared Env Group: markova-prod-core (DATABASE_URL, REDIS_URL, SERVICE_AUTH_SECRET, VAULT_MASTER_KEY, etc.)
+# - Shared Env Group: markova-prod-core (DATABASE_URL [markova_app via Supabase :6543 pooler], MIGRATION_DATABASE_URL [direct :5432 one-off only], REDIS_URL, SERVICE_AUTH_SECRET, TELEPHONY_WEBHOOK_SECRET, VAULT_MASTER_KEY, CLOUDFLARE_ACCESS_AUD, CLOUDFLARE_TEAM_DOMAIN)
 # - Playground Preserved: markova-ai-backend-us (isolated R&D playground, completely separate from production workflow)
 
 services:
@@ -22,6 +22,14 @@ services:
         value: 8000
       - key: ENABLE_DEMO_AUTH
         value: "false"
+      - key: ENABLE_PUBLIC_DOCS
+        value: "false"
+      - key: TRUST_PROXY_HOPS
+        value: "2"
+      - key: CF_ACCESS_ENFORCED
+        value: "true"
+      - key: ALLOWED_ORIGINS
+        value: https://app.markova.tech,https://admin.markova.tech
       - key: AUTH_SERVICE_URL
         value: http://markova-auth-service:5001
       - key: TENANT_SERVICE_URL
@@ -33,7 +41,7 @@ services:
       - key: KNOWLEDGE_SERVICE_URL
         value: http://markova-knowledge-service:5006
       - key: ORCHESTRATOR_URL
-        value: https://markova-orchestrator.onrender.com
+        value: http://markova-orchestrator:10000
 
   # ── Public Carrier Edge: Multi-Tenant AI Voice Orchestrator ──────────────────
   - type: web
@@ -68,6 +76,8 @@ services:
         value: https://app.markova.tech,https://admin.markova.tech
       - key: ORCHESTRATOR_BASE_URL
         value: https://markova-orchestrator.onrender.com
+      - key: PROMETHEUS_SCRAPE_SECRET
+        sync: false
 
   # ── Private Mesh: Sovereign Identity Vault ───────────────────────────────────
   - type: pserv
@@ -85,6 +95,14 @@ services:
         value: 5001
       - key: AUTH_MODE
         value: hybrid
+      - key: ACCESS_TOKEN_TTL
+        value: 15m
+      - key: ALLOW_BODY_REFRESH
+        value: "false"
+      - key: COOKIE_DOMAIN
+        value: .markova.tech
+      - key: TRUST_PROXY_HOPS
+        value: "1"
       - key: DB_POOL_MAX
         value: 6
       - key: JWT_PRIVATE_KEY_B64
@@ -106,6 +124,8 @@ services:
         value: 5002
       - key: DB_POOL_MAX
         value: 4
+      - key: CONTACT_LEAD_COMPANY_ID
+        sync: false
 
   # ── Private Mesh: Agent Studio & Configuration ───────────────────────────────
   - type: pserv

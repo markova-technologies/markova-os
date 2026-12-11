@@ -22,9 +22,7 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.64.0",
-    "glob": "^15.0.0",
-    "picomatch": "^4.0.7",
-    "tmp": "^0.2.7"
+    "picomatch": "^4.0.7"
   },
   "overrides": {
     "axios": "^1.21.1",
@@ -33,7 +31,6 @@
     "multer": "^2.5.0",
     "picomatch": "^4.0.7",
     "proxy-addr": "^2.0.8",
-    "tar": "^7.5.24",
     "tmp": "^0.2.7",
     "ws": "^8.23.1",
     "engine.io-client": {

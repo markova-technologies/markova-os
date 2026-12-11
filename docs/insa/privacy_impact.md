@@ -30,5 +30,5 @@ Authorized tenant `owner` or `admin` users can execute an immediate, tenant-isol
 ---
 
 ## 4. Automated Retention Schedule (Deployment Configuration Note)
-- **Implemented Today:** On-demand tenant erasure via `POST /v1/privacy/delete` + ephemeral Valkey TTL expiration (`<= 15m` session cache / `<= 1h` call state).
+- **Implemented Today:** On-demand tenant erasure via `POST /v1/privacy/delete`, ephemeral Valkey TTL expiration (`<= 15m` session cache / `<= 1h` call state), 24-hour generated TTS audio cache cleanup (`services/orchestrator/main.py` `cleanup_old_audio()`), and strict isolation of public marketing inquiries (`POST /api/contact`) into platform-owned `CONTACT_LEAD_COMPANY_ID` (never arbitrary tenant workspaces).
 - **Pre-Production Operational Requirement:** Scheduled automated purge jobs (e.g., 30-day recording expiry and 90-day transcript anonymization cron) must be enabled via scheduled job (`pg_cron` or Render Cron Job) in the production environment according to each customer's Data Processing Agreement (DPA).

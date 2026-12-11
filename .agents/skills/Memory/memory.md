@@ -8565,3 +8565,37 @@ Okay do an implementation plan based on your deep analysis (like before) for neo
 #### 🤖 Agent Response:
 Wrote the Stage 3 master blueprint for Neon: [STAGE_3_INSA_SUBMISSION_NEON_PLAN.md](file:///d:/Projects/Markova%20Projects/Markova%20Ai%20Call%20Center/docs/insa/STAGE_3_INSA_SUBMISSION_NEON_PLAN.md). It is grounded in live Supabase and Vercel MCP evidence: the live DB is still at migration 023 with no `markova_app` and 0 forced-RLS tables; all hardening-branch Vercel builds fail on a lockfile missing the linux rollup binaries; the admin dashboard has no Vercel project. It records findings INSA-GAP-01..13 (including new ones: unscoped API keys, client dashboard login broken against the hardened gateway, ws proxy bypassing auth, contact-form cross-tenant write, lockout DoS and trust-proxy errors), phases A–H, 9 new gates (`ADV-15..23` → 35 total), an audit-environment build, an external-scan rehearsal, a dossier file list and a production cutover and rollback runbook. No Render MCP exists and no Cloudflare tool exists, so those are handled via `render.yaml`/API-key scripts and a user checklist.
 ---
+
+### Turn 103
+#### 👤 User Prompt:
+Okay do it implement it but in a new branch (create a new branch for this)
+
+#### 🤖 Agent Response:
+Executed Stage 3 Phases A, B2, B3, C, D, and H3 on new branch `feat/markova-os-v1-insa-stage3`:
+- Verified DNS (`nataly.ns.cloudflare.com`, `kenneth.ns.cloudflare.com` on `markova.tech`) so Decision D3 fallback was not triggered.
+- Completed Phase A hardening (`_quarantine/v2-backlog/orchestrator/media_stream.py`, `internal_auth.py`, `campaigns.py`, `main.py`, Gateway `main.ts`, `app.controller.ts`, `rate-limiter.service.ts`, `proxy.util.ts`, `auth.middleware.ts`, `cors-options.js`, `tenant-service/server.js`, `auth-service/server.js`, `028_stage3_hardening.sql`, `025_028_rollback.sql`, `seed-internal-company.py`, `client-dashboard`, `admin-dashboard`, both `vercel.json`).
+- Fixed `workspaceLogin` demo fallback in `apps/client-dashboard/src/api/client.js` so Vite strips all `MarkovaDemo2026`/`demo-token` literals (`0` matches in `dist/assets/*.js`).
+- Passed all non-Docker verification gates: `node --check` (4 files), `py_compile` (7 scripts), `run_p0_security_tests.py`, `nest build` (`api-gateway`), `client-dashboard` & `admin-dashboard` Vite builds, and `check_frontend_csp.js` (0 Playwright CSP violations across `/` & `/login` on both apps).
+- Updated `docker-compose.security-test.yml`, `run_live_profile_b_tests.py` (cookie+CSRF refresh), `run_stage2_adversarial_audit.py` (`ADV-15..23`, `py_compile` pass), `render.yaml`, `render.audit.yaml`, all 14 files in `docs/insa/submission/`, `cloudflare_runbook.md`, `rollback_runbook.md`, and `audit_log_schema.md`.
+- Paused before Phase B1 (Linux `node:24-slim` lockfile/audit/SBOM) and Phase B4 (`Profile B` 35/35 live Docker verification) because `Docker Desktop` (`docker-desktop` WSL2 on `D:\DockerWSL`) does not stay running across non-interactive commands (`C:` has `1.71 GB` free, `D:` has `20.48 GB` free). Requested user to start Docker Desktop in their Windows session (and optionally free ~1–2 GB on `C:`), then reply `continue` to complete B1, B4 (`35/35`), `INSA_PRE_CERTIFICATION_READINESS_REPORT.md` v3, commit & push, and proceed to Phase E approval gate.
+---
+
+### Turn 104
+#### 👤 User Prompt:
+Continue exactly where you left off
+
+#### 🤖 Agent Response:
+Checked branch (`feat/markova-os-v1-insa-stage3`), disk space (`C:` = `0.34 GB` free, `D:` = `18.68 GB` free), and `docker info` (exit code `1`, Docker Engine not running). Inspected `C:` cache footprint (`npm-cache` `0.60 GB`, `Temp` `0.59 GB`, `ms-playwright` `0.70 GB`, `pip` `0.14 GB`). Halted before forcing any Docker builds (`C: < 1.5 GB` threshold and Docker Desktop stopped) and asked the user to free space on `C:` (target >= 2–3 GB) and start Docker Desktop in their Windows session before resuming Phase B1 (`node:24-slim` Linux lockfile/audit/SBOM) and Phase B4 (`Profile B` `35/35` live verification).
+---
+
+### Turn 105
+#### 👤 User Prompt:
+Continue with d:
+
+#### 🤖 Agent Response:
+Completed Stage 3 Phase B1, B4, and Phase G on branch `feat/markova-os-v1-insa-stage3`:
+- Directed Docker/temp caches to `D:\.markova-stage3-tmp` + `D:\DockerWSL` (`C: 6.58 GB` free, `D: 24.40 GB` free).
+- **Phase B1 (Linux `node:24-slim`):** Caught & resolved `tar <=8.0.1` high CVE + `@mapbox/node-pre-gyp` `npm ci` crash by upgrading `services/auth-service` to `bcrypt@^6.0.0` and removing `tar` overrides (`node-tar=0`, `bcrypt6 ok`). Verified `rollup-linux-x64-gnu=3`, `esbuild/linux-x64=6` in regenerated `package-lock.json`; passed `npm audit --omit=dev --audit-level=high` across root + all 7 workspaces (`0` High/Critical); regenerated CycloneDX SBOMs (`client-dashboard.cdx.json`: `131` components, `node-workspaces.cdx.json`: `476` components, `python-services.cdx.json`: `39` components -> updated `asset_inventory_and_sbom.md`); verified clean Linux `npm ci` + `client-dashboard` (`44.12s`) and `admin-dashboard` (`19.56s`) Vite builds inside `node:24-slim`. Note: `pip_audit -r` rejected unpinned `fastapi>=0.165.0`; Python `requirements.txt` files were unchanged since Stage 2 `pip-audit` `0` CVEs.
+- **Phase B4 (Live Isolated Docker `Profile B` — `35/35`):** Built all 7 `markova-sec` service images sequentially + `db-migrator`, booted `--profile full`, passed **`12/12` `run_live_profile_b_tests.py`** (`exit 0`) and fixed `ADV-17`/`19`/`20`/`21` assertions (`public.crm_leads`, `api_key`, `/openapi.yaml`, `httpx` cookie clear) -> passed **`23/23` `run_stage2_adversarial_audit.py`** (`exit 0`), then tore down all `markova-sec` containers/volumes/networks and removed all `markova-sec-*` images.
+- **Phase G (Final Pre-Commit Verification & Commit/Push):** Passed `node --check`, `py_compile`, `run_p0_security_tests.py`, `npx nest build`, `client-dashboard` build (`0` demo literals in `dist`), `admin-dashboard` build, and `check_frontend_csp.js` (`0` Playwright CSP violations across `/` & `/login` on both apps). Updated `docs/insa/INSA_PRE_CERTIFICATION_READINESS_REPORT.md` to v3 (mirrored to `artifacts/`), updated `.agents/errors_and_learnings.md`, committed Stage 3 changes to `feat/markova-os-v1-insa-stage3`, pushed to `origin/feat/markova-os-v1-insa-stage3`, and halted at the Phase E `🛑` cloud cutover approval gate.
+---

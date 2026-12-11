@@ -173,7 +173,8 @@ services:
       TEST_ONLY_TOTP_SEED: ${TEST_ONLY_TOTP_SEED:-JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP}
     command: >
       sh -c "python scripts/migrate.py &&
-             python scripts/security/seed-test-tenants.py"
+             python scripts/security/seed-test-tenants.py &&
+             python scripts/security/seed-internal-company.py"
     networks:
       - mesh_internal
     depends_on:
@@ -196,6 +197,8 @@ services:
       JWT_ACCESS_EXPIRY: 15m
       JWT_REFRESH_EXPIRY_DAYS: "7"
       FRONTEND_URL: http://127.0.0.1:18000
+      ALLOW_BODY_REFRESH: "false"
+      TRUST_PROXY_HOPS: "1"
     networks:
       - mesh_internal
       - egress_mock_net
@@ -222,6 +225,8 @@ services:
     environment:
       <<: *test-env
       PORT: "5002"
+      CONTACT_LEAD_COMPANY_ID: "00000000-0000-4000-8000-000000000099"
+      BILLING_WEBHOOK_SECRET: ${TEST_BILLING_WEBHOOK_SECRET:-TEST_ONLY_BILLING_WEBHOOK_SECRET_0123456789abcdef}
     networks:
       - mesh_internal
       - egress_mock_net
@@ -229,6 +234,8 @@ services:
       pgbouncer:
         condition: service_healthy
       auth-service:
+        condition: service_healthy
+      valkey-test:
         condition: service_healthy
     deploy:
       resources:
@@ -329,6 +336,7 @@ services:
     environment:
       <<: *test-env
       PORT: "6000"
+      ENVIRONMENT: production
       KNOWLEDGE_SERVICE_URL: http://knowledge-service:5006
       TOOL_ENGINE_URL: http://tool-engine:5004
       OPENAI_API_KEY: sk-TEST_ONLY_WIREMOCK_OPENAI
@@ -380,6 +388,8 @@ services:
       ORCHESTRATOR_URL: http://orchestrator:6000
       CLOUDFLARE_ACCESS_JWKS_URI: http://wiremock-providers:8080/cdn-cgi/access/certs
       CLOUDFLARE_ACCESS_AUD: TEST_ONLY_CF_ACCESS_AUD
+      TRUST_PROXY_HOPS: "0"
+      ENABLE_PUBLIC_DOCS: "false"
     networks:
       - edge_net
       - mesh_internal

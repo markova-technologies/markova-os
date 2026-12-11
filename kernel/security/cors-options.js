@@ -50,6 +50,7 @@ function buildCorsOptions() {
       'x-service-auth',
       'x-gateway-sig',
       'x-gateway-timestamp',
+      'x-markova-csrf',
     ],
   };
 }

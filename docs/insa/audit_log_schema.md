@@ -1,7 +1,7 @@
 # Audit Logging Schema, Integrity & Retention Policy
 
-**Reference:** INSA Information Systems Audit Logging Requirements — Markova OS V1 (`feat/markova-os-v1-hardening`)
-**Status:** Verified against `public.audit_logs`, `025_activate_force_rls.sql`, `kernel/identity/request-logger.js`, and `services/orchestrator/main.py`.
+**Reference:** INSA Information Systems Audit Logging Requirements — Markova OS V1 (`feat/markova-os-v1-insa-stage3`)
+**Status:** Verified against `public.audit_logs`, `025_activate_force_rls.sql`, `028_stage3_hardening.sql`, `kernel/identity/request-logger.js`, `services/tenant-service/server.js`, and `services/orchestrator/main.py`.
 
 ---
 
@@ -14,7 +14,8 @@ Tracked security events include:
 - Authentication & MFA: `COMPANY_REGISTERED`, `USER_LOGIN`, `AUTH_LOCKOUT`, `PLATFORM_ADMIN_LOGIN`, `PLATFORM_ADMIN_LOCKOUT`, `IMPERSONATE_CODE_ISSUED`, `IMPERSONATE_SESSION_REDEEMED`.
 - Access & Role Changes: `USER_INVITED`, `INVITATION_ACCEPTED`, `ROLE_CHANGED`, `USER_DEACTIVATED`, `SESSION_REVOKED`.
 - Tool & AI Governance: `TOOL_UNAUTHORIZED_ATTEMPT`, `TOOL_RBAC_DENIED`, `TOOL_SSRF_BLOCKED`, `TOOL_EXECUTED`, `TOOL_PROPOSED`, `TOOL_PENDING_APPROVAL`, `DATA_RESIDENCY_VIOLATION`.
-- Privacy & Secrets: `PRIVACY_ERASURE` (stores SHA-256 subject hash, never raw erased PII), `KNOWLEDGE_SOURCE_CREATED`.
+- Privacy, Billing & Secrets: `PRIVACY_ERASURE` (stores SHA-256 subject hash, never raw erased PII), `KNOWLEDGE_SOURCE_CREATED`, `BILLING_WEBHOOK_PROCESSED` (Valkey `NX` idempotency + HMAC timestamp verification), `CONTACT_LEAD_SUBMITTED` (`CONTACT_LEAD_COMPANY_ID` scoped).
+- Telemetry & Metrics Access: Orchestrator `/metrics` returns `404` when `PROMETHEUS_SCRAPE_SECRET` is unset in production (`A3`) and enforces `hmac.compare_digest` bearer verification when configured; `/health/detailed` returns `404` without valid internal HMAC signature.
 
 ### 1.2 Database-Enforced Immutability (Append-Only)
 - Migration `025_activate_force_rls.sql` explicitly revokes destructive privileges from the runtime application role:

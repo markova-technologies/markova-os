@@ -98,8 +98,164 @@ function normalizeClientRegisterBody(req, _res, next) {
 }
 
 
-const { buildCorsOptions, applyExpressSecurityHeaders } = require('../../kernel/security/cors-options');
+const { buildCorsOptions, applyExpressSecurityHeaders, getAllowedOrigins } = require('../../kernel/security/cors-options');
 const { LocalVault } = require('../../kernel/identity/secret-vault');
+
+function parseCookies(cookieHeader) {
+  const out = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function shouldAllowBodyRefresh() {
+  if (process.env.ALLOW_BODY_REFRESH === 'true') return true;
+  if (process.env.ALLOW_BODY_REFRESH === 'false') return false;
+  if (process.env.NODE_ENV === 'production') return false;
+  if ((process.env.AUTH_MODE || 'hybrid').toLowerCase() === 'hybrid') return false;
+  return true;
+}
+
+function getRefreshCookieName() {
+  return process.env.NODE_ENV === 'production' ? '__Secure-markova_rt' : 'markova_rt';
+}
+
+function setRefreshCookie(res, refreshToken) {
+  if (!res || typeof res.cookie !== 'function' || !refreshToken) return;
+  const isProd = process.env.NODE_ENV === 'production';
+  const opts = {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: 'strict',
+    path: '/v1/auth',
+    maxAge: REFRESH_TOKEN_DAYS * 24 * 60 * 60 * 1000,
+  };
+  if (process.env.COOKIE_DOMAIN) {
+    opts.domain = process.env.COOKIE_DOMAIN;
+  }
+  res.cookie(getRefreshCookieName(), refreshToken, opts);
+}
+
+function clearRefreshCookie(res) {
+  if (!res || typeof res.clearCookie !== 'function') return;
+  const isProd = process.env.NODE_ENV === 'production';
+  const opts = {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: 'strict',
+    path: '/v1/auth',
+  };
+  if (process.env.COOKIE_DOMAIN) {
+    opts.domain = process.env.COOKIE_DOMAIN;
+  }
+  res.clearCookie('__Secure-markova_rt', opts);
+  res.clearCookie('markova_rt', { ...opts, secure: false });
+}
+
+function isAllowedOriginHeader(origin) {
+  if (!origin) return false;
+  const allowed = getAllowedOrigins();
+  if (allowed.includes(origin)) return true;
+  if (process.env.NODE_ENV !== 'production' && (origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:'))) {
+    return true;
+  }
+  return false;
+}
+
+// Fail-closed auth throttling: Valkey primary + per-process in-memory TTL fallback (A5 / INSA-GAP-05 / GAP-11)
+const _authFallbackMap = new Map();
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_WINDOW_SEC = 15 * 60;
+
+function _fallbackIncr(key) {
+  const now = Date.now();
+  const entry = _authFallbackMap.get(key);
+  if (!entry || now >= entry.expiresAt) {
+    if (_authFallbackMap.size > 20000) _authFallbackMap.clear();
+    _authFallbackMap.set(key, { count: 1, expiresAt: now + AUTH_WINDOW_MS });
+    return 1;
+  }
+  entry.count += 1;
+  return entry.count;
+}
+
+function _fallbackGet(key) {
+  const entry = _authFallbackMap.get(key);
+  if (!entry) return 0;
+  if (Date.now() >= entry.expiresAt) {
+    _authFallbackMap.delete(key);
+    return 0;
+  }
+  return entry.count;
+}
+
+async function _safeIncr(key) {
+  if (redisClient && redisClient.isReady) {
+    try {
+      const count = await redisClient.incr(key);
+      await redisClient.expire(key, AUTH_WINDOW_SEC);
+      return count;
+    } catch {}
+  }
+  return _fallbackIncr(key);
+}
+
+async function _safeGet(key) {
+  if (redisClient && redisClient.isReady) {
+    try {
+      const val = await redisClient.get(key);
+      return val ? parseInt(val, 10) : 0;
+    } catch {}
+  }
+  return _fallbackGet(key);
+}
+
+async function _safeDel(key) {
+  _authFallbackMap.delete(key);
+  if (redisClient && redisClient.isReady) {
+    try {
+      await redisClient.del(key);
+    } catch {}
+  }
+}
+
+async function checkAuthThrottle(scope, normalizedEmail, clientIp) {
+  const pairKey = `${scope}_attempts:${normalizedEmail}:${clientIp}`;
+  const emailKey = `${scope}_email_attempts:${normalizedEmail}`;
+  const [pairAttempts, emailAttempts] = await Promise.all([_safeGet(pairKey), _safeGet(emailKey)]);
+  if (pairAttempts >= 5) {
+    return { locked: true, pairKey, emailKey };
+  }
+  if (emailAttempts >= 20) {
+    const delaySec = Math.min(2 ** Math.min(emailAttempts - 20, 4), 8);
+    await new Promise((r) => setTimeout(r, delaySec * 1000));
+  }
+  return { locked: false, pairKey, emailKey };
+}
+
+async function recordAuthFailure(scope, normalizedEmail, clientIp) {
+  const pairKey = `${scope}_attempts:${normalizedEmail}:${clientIp}`;
+  const emailKey = `${scope}_email_attempts:${normalizedEmail}`;
+  const [pairCount, emailCount] = await Promise.all([_safeIncr(pairKey), _safeIncr(emailKey)]);
+  return { pairCount, emailCount };
+}
+
+async function clearAuthThrottle(scope, normalizedEmail, clientIp) {
+  await Promise.all([
+    _safeDel(`${scope}_attempts:${normalizedEmail}:${clientIp}`),
+    _safeDel(`${scope}_email_attempts:${normalizedEmail}`),
+  ]);
+}
 
 // Banking/INSA Password Complexity Policy (12+ chars, upper, lower, digit, symbol, no common words)
 const STRONG_PASSWORD_REGEX = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{12,128}$/;
@@ -114,6 +270,12 @@ function validateStrongPassword(password) {
   }
   return null;
 }
+
+const trustProxyHops =
+  process.env.TRUST_PROXY_HOPS !== undefined && process.env.TRUST_PROXY_HOPS !== ''
+    ? Number(process.env.TRUST_PROXY_HOPS)
+    : 1;
+app.set('trust proxy', Number.isFinite(trustProxyHops) ? trustProxyHops : 1);
 
 applyExpressSecurityHeaders(app);
 app.use(cors(buildCorsOptions()));
@@ -580,16 +742,13 @@ app.post(
   }
 
   const normalizedEmail = String(email || '').trim().toLowerCase();
-  const clientIp = req.ip || req.headers['x-forwarded-for'] || 'unknown';
-  const rateLimitKey = `login_attempts:${normalizedEmail}:${clientIp}`;
+  const clientIp = req.ip || 'unknown';
 
   try {
-    if (redisClient.isReady) {
-      const attempts = await redisClient.get(rateLimitKey);
-      if (attempts && parseInt(attempts, 10) >= 5) {
-        res.setHeader('Retry-After', '900');
-        return res.status(429).json({ error: 'Too many failed login attempts. Account locked for 15 minutes.' });
-      }
+    const throttle = await checkAuthThrottle('login', normalizedEmail, clientIp);
+    if (throttle.locked) {
+      res.setHeader('Retry-After', '900');
+      return res.status(429).json({ error: 'Too many failed login attempts. Account locked for 15 minutes.' });
     }
 
     const userRes = await pool.query(
@@ -598,10 +757,10 @@ app.post(
     );
 
     if (userRes.rows.length === 0) {
-      if (redisClient.isReady) {
-        const count = await redisClient.incr(rateLimitKey);
-        await redisClient.expire(rateLimitKey, 15 * 60);
-        if (count >= 5) res.setHeader('Retry-After', '900');
+      const { pairCount } = await recordAuthFailure('login', normalizedEmail, clientIp);
+      if (pairCount >= 5) {
+        res.setHeader('Retry-After', '900');
+        return res.status(429).json({ error: 'Too many failed login attempts. Account locked for 15 minutes.' });
       }
       return res.status(401).json({ error: 'Invalid email or password' });
     }
@@ -615,11 +774,7 @@ app.post(
     return await runWithTenantContext(user.company_id, async () => {
       const isValidPassword = await bcrypt.compare(password, user.password_hash);
       if (!isValidPassword) {
-        let count = 1;
-        if (redisClient.isReady) {
-          count = await redisClient.incr(rateLimitKey);
-          await redisClient.expire(rateLimitKey, 15 * 60); // 15 minutes lockout
-        }
+        const { pairCount: count } = await recordAuthFailure('login', normalizedEmail, clientIp);
         if (count >= 5) {
           await pool.query(
             `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id, new_value)
@@ -633,7 +788,7 @@ app.post(
       }
 
       // Successful login - clear failed attempts
-      if (redisClient.isReady) await redisClient.del(rateLimitKey);
+      await clearAuthThrottle('login', normalizedEmail, clientIp);
 
       const companyRes = await pool.query('SELECT id, name, slug, logo_url, plan FROM companies WHERE id = $1', [user.company_id]);
       const company = companyRes.rows[0] || {};
@@ -714,12 +869,15 @@ app.post(
         email: user.email,
         role: user.role
       };
+      setRefreshCookie(res, refreshToken);
       const body = {
         success: true,
         token,
-        refreshToken,
         user: userPayload
       };
+      if (shouldAllowBodyRefresh()) {
+        body.refreshToken = refreshToken;
+      }
       if (req.path.startsWith('/api/clients/')) {
         body.client = userPayload;
       }
@@ -934,6 +1092,11 @@ app.post(['/api/auth/exchange-supabase', '/v1/auth/exchange-supabase'], async (r
   try {
     const supaClaims = await verifyUpstreamSupabaseToken(upstreamToken);
     const result = await provisionOrResolveSupabaseUser(supaClaims, req);
+    setRefreshCookie(res, result.refreshToken);
+    if (!shouldAllowBodyRefresh()) {
+      const { refreshToken: _rt, ...safeResult } = result;
+      return res.json(safeResult);
+    }
     return res.json(result);
   } catch (err) {
     console.error('Supabase Token Exchange Error:', err.message);
@@ -956,14 +1119,13 @@ app.post(
       return res.status(400).json({ error: 'Email and password are required' });
     }
 
-    const rateLimitKey = `admin_login_attempts:${normalizedEmail}:${req.ip || 'unknown'}`;
+    const adminIp = req.ip || 'unknown';
 
     try {
-      if (redisClient.isReady) {
-        const attempts = await redisClient.get(rateLimitKey);
-        if (attempts && parseInt(attempts, 10) >= 5) {
-          return res.status(429).json({ error: 'Too many failed operator login attempts. Try again in 15 minutes.' });
-        }
+      const throttle = await checkAuthThrottle('admin_login', normalizedEmail, adminIp);
+      if (throttle.locked) {
+        res.setHeader('Retry-After', '900');
+        return res.status(429).json({ error: 'Too many failed operator login attempts. Try again in 15 minutes.' });
       }
 
       const adminRes = await pool.query(
@@ -972,9 +1134,10 @@ app.post(
       );
 
       if (adminRes.rows.length === 0) {
-        if (redisClient.isReady) {
-          await redisClient.incr(rateLimitKey);
-          await redisClient.expire(rateLimitKey, 15 * 60);
+        const { pairCount } = await recordAuthFailure('admin_login', normalizedEmail, adminIp);
+        if (pairCount >= 5) {
+          res.setHeader('Retry-After', '900');
+          return res.status(429).json({ error: 'Too many failed operator login attempts. Try again in 15 minutes.' });
         }
         return res.status(401).json({ error: 'Invalid operator credentials' });
       }
@@ -986,9 +1149,10 @@ app.post(
 
       const isValidPassword = await bcrypt.compare(password, admin.password_hash);
       if (!isValidPassword) {
-        if (redisClient.isReady) {
-          await redisClient.incr(rateLimitKey);
-          await redisClient.expire(rateLimitKey, 15 * 60);
+        const { pairCount } = await recordAuthFailure('admin_login', normalizedEmail, adminIp);
+        if (pairCount >= 5) {
+          res.setHeader('Retry-After', '900');
+          return res.status(429).json({ error: 'Too many failed operator login attempts. Try again in 15 minutes.' });
         }
         return res.status(401).json({ error: 'Invalid operator credentials' });
       }
@@ -1005,23 +1169,21 @@ app.post(
           totpSecretPlain = await vault.decryptEnvelope('platform-admins', totpSecretPlain);
         }
         if (!totpUtil.verifyTotp(totpSecretPlain, totpCode)) {
-          if (redisClient.isReady) {
-            const count = await redisClient.incr(rateLimitKey);
-            await redisClient.expire(rateLimitKey, 15 * 60);
-            if (count >= 5) {
-              await pool.query(
-                `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id, new_value)
-                 VALUES (NULL, $1, 'PLATFORM_ADMIN_LOCKOUT', 'platform_admin', $1, $2)`,
-                [admin.id, JSON.stringify({ email: normalizedEmail, ip: req.ip, reason: 'totp_failed' })]
-              ).catch(() => {});
-              res.setHeader('Retry-After', '900');
-            }
+          const { pairCount: count } = await recordAuthFailure('admin_login', normalizedEmail, adminIp);
+          if (count >= 5) {
+            await pool.query(
+              `INSERT INTO audit_logs (company_id, user_id, action, entity_type, entity_id, new_value)
+               VALUES (NULL, $1, 'PLATFORM_ADMIN_LOCKOUT', 'platform_admin', $1, $2)`,
+              [admin.id, JSON.stringify({ email: normalizedEmail, ip: adminIp, reason: 'totp_failed' })]
+            ).catch(() => {});
+            res.setHeader('Retry-After', '900');
+            return res.status(429).json({ error: 'Too many failed operator login attempts. Try again in 15 minutes.' });
           }
           return res.status(401).json({ error: 'Valid 6-digit TOTP MFA code is required' });
         }
       }
 
-      if (redisClient.isReady) await redisClient.del(rateLimitKey);
+      await clearAuthThrottle('admin_login', normalizedEmail, adminIp);
       await pool.query('UPDATE platform_admins SET last_login_at = NOW() WHERE id = $1', [admin.id]);
 
       const token = signPlatformAdminJwt(admin);
@@ -1222,10 +1384,26 @@ app.post(['/api/auth/verify-token', '/v1/auth/verify-token'], async (req, res) =
   }
 });
 
-// Refresh Token Endpoint — SHA-256 Hashed Single-Use Rotation with Family Theft Detection (P0-SEC-012 / F-12)
+// Refresh Token Endpoint — HttpOnly Cookie + SHA-256 Hashed Single-Use Rotation with Family Theft Detection (P0-SEC-012 / F-12 / A8)
 app.post(['/api/auth/refresh-token', '/v1/auth/refresh', '/v1/auth/refresh-token'], async (req, res) => {
-  const { refreshToken } = req.body || {};
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies['__Secure-markova_rt'] || cookies['markova_rt'] || null;
+  const allowBody = shouldAllowBodyRefresh();
+  const bodyToken = allowBody ? req.body?.refreshToken || null : null;
+
+  const usingCookie = Boolean(cookieToken);
+  const refreshToken = cookieToken || bodyToken;
   if (!refreshToken) return res.status(400).json({ error: 'Refresh token is required' });
+
+  if (usingCookie) {
+    if (req.headers['x-markova-csrf'] !== '1') {
+      return res.status(403).json({ error: 'Forbidden: Missing CSRF confirmation header' });
+    }
+    const originHeader = req.headers.origin;
+    if (!isAllowedOriginHeader(originHeader)) {
+      return res.status(403).json({ error: 'Forbidden: Invalid request origin' });
+    }
+  }
 
   const tokenHash = sha256Hex(refreshToken);
   let sessionCompanyId = null;
@@ -1331,7 +1509,12 @@ app.post(['/api/auth/refresh-token', '/v1/auth/refresh', '/v1/auth/refresh-token
       subscriptionPlan: session.plan,
     });
 
-      res.json({ success: true, token, refreshToken: newRefreshToken });
+      setRefreshCookie(res, newRefreshToken);
+      const refreshBody = { success: true, token };
+      if (allowBody) {
+        refreshBody.refreshToken = newRefreshToken;
+      }
+      res.json(refreshBody);
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
       console.error('Refresh Token Error:', err);
@@ -1342,10 +1525,35 @@ app.post(['/api/auth/refresh-token', '/v1/auth/refresh', '/v1/auth/refresh-token
   });
 });
 
-// Logout User — Instant <50ms Valkey Revocation (P0-SEC-014 / F-14)
+// Logout User — Instant <50ms Valkey Revocation + Cookie Clear (P0-SEC-014 / F-14 / A8)
 app.post(['/api/auth/logout', '/v1/auth/logout'], async (req, res) => {
   const authHeader = req.headers.authorization;
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieRt = cookies['__Secure-markova_rt'] || cookies['markova_rt'] || null;
+
+  clearRefreshCookie(res);
+
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    if (cookieRt) {
+      try {
+        const tokenHash = sha256Hex(cookieRt);
+        const metaRes = await pool.query(
+          'SELECT session_id, company_id FROM public.auth_lookup_session_tenant($1)',
+          [tokenHash]
+        );
+        if (metaRes.rows.length > 0) {
+          const { session_id: sid, company_id: cid } = metaRes.rows[0];
+          await runWithTenantContext(cid, () =>
+            pool.query('UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE id = $1', [sid])
+          );
+          if (redisClient.isReady) {
+            await redisClient.set(`revoked_sid:${sid}`, '1', { EX: 900 });
+            await redisClient.set(`session_revoked:${sid}`, 'true', { EX: 900 });
+          }
+        }
+      } catch {}
+      return res.json({ success: true });
+    }
     return res.status(400).json({ error: 'Token is required' });
   }
 
@@ -1455,10 +1663,10 @@ app.post(['/api/auth/switch-workspace', '/v1/auth/switch-workspace'], async (req
         subscriptionPlan: m.plan || 'starter',
       });
 
-      return res.json({
+      setRefreshCookie(res, refreshToken);
+      const swBody = {
         success: true,
         token,
-        refreshToken,
         user: {
           id: userId,
           company_id: m.company_id,
@@ -1469,7 +1677,11 @@ app.post(['/api/auth/switch-workspace', '/v1/auth/switch-workspace'], async (req
           role: m.role,
           permissions,
         },
-      });
+      };
+      if (shouldAllowBodyRefresh()) {
+        swBody.refreshToken = refreshToken;
+      }
+      return res.json(swBody);
     });
   } catch (err) {
     return res.status(401).json({ error: 'Invalid authentication token' });
@@ -3162,20 +3374,23 @@ app.post(['/api/auth/workspace-login', '/v1/auth/workspace-login'], async (req, 
       return res.status(403).json({ error: 'This workspace is currently suspended.' });
     }
 
-    // Rate limiting
-    const rateLimitKey = `login_attempts:${cleanEmail}`;
-    try {
-      const attempts = await redisClient.get(rateLimitKey);
-      if (attempts && parseInt(attempts, 10) >= 5) {
-        res.setHeader('Retry-After', '900');
-        return res.status(429).json({ error: 'Too many failed login attempts. Please try again in 15 minutes.' });
-      }
-    } catch (e) {}
+    // Rate limiting (A5: fail-closed Valkey + in-memory fallback, keyed by (email, ip) + soft per-email delay)
+    const wsClientIp = req.ip || 'unknown';
+    const wsThrottle = await checkAuthThrottle('workspace_login', cleanEmail, wsClientIp);
+    if (wsThrottle.locked) {
+      res.setHeader('Retry-After', '900');
+      return res.status(429).json({ error: 'Too many failed login attempts. Please try again in 15 minutes.' });
+    }
 
     // 2. Find user by email via SECURITY DEFINER RPC
     const userRes = await pool.query('SELECT * FROM public.auth_lookup_user_by_email($1)', [cleanEmail]);
 
     if (userRes.rows.length === 0) {
+      const { pairCount } = await recordAuthFailure('workspace_login', cleanEmail, wsClientIp);
+      if (pairCount >= 5) {
+        res.setHeader('Retry-After', '900');
+        return res.status(429).json({ error: 'Too many failed login attempts. Please try again in 15 minutes.' });
+      }
       return res.status(401).json({ error: 'Invalid email or password' });
     }
 
@@ -3204,17 +3419,16 @@ app.post(['/api/auth/workspace-login', '/v1/auth/workspace-login'], async (req, 
     // 4. Verify password
     const isValidPassword = await bcrypt.compare(password, user.password_hash);
     if (!isValidPassword) {
-      try {
-        await redisClient.incr(rateLimitKey);
-        await redisClient.expire(rateLimitKey, 15 * 60);
-      } catch (e) {}
+      const { pairCount } = await recordAuthFailure('workspace_login', cleanEmail, wsClientIp);
+      if (pairCount >= 5) {
+        res.setHeader('Retry-After', '900');
+        return res.status(429).json({ error: 'Too many failed login attempts. Please try again in 15 minutes.' });
+      }
       return res.status(401).json({ error: 'Invalid email or password' });
     }
 
     // Clear failed attempts
-    try {
-      await redisClient.del(rateLimitKey);
-    } catch (e) {}
+    await clearAuthThrottle('workspace_login', cleanEmail, wsClientIp);
 
     return runWithTenantContext(company.id, async () => {
       // 5. Fetch permissions
@@ -3276,10 +3490,10 @@ app.post(['/api/auth/workspace-login', '/v1/auth/workspace-login'], async (req, 
         [company.id, user.id, 'WORKSPACE_LOGIN', 'user', user.id]
       );
 
-      return res.json({
+      setRefreshCookie(res, refreshToken);
+      const wlBody = {
         success: true,
         token,
-        refreshToken,
         user: {
           id: user.id,
           company_id: company.id,
@@ -3291,7 +3505,11 @@ app.post(['/api/auth/workspace-login', '/v1/auth/workspace-login'], async (req, 
           role: effectiveRole
         },
         permissions
-      });
+      };
+      if (shouldAllowBodyRefresh()) {
+        wlBody.refreshToken = refreshToken;
+      }
+      return res.json(wlBody);
     });
   } catch (error) {
     console.error('Workspace Login Error:', error);

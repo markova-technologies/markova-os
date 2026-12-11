@@ -109,6 +109,46 @@ def verify_internal_request(request, expected_company_id: Optional[str] = None, 
     raise HTTPException(status_code=401, detail="Authentication required (signed gateway or service auth)")
 
 
+def require_verified_tenant(request, expected_company_id: Optional[str] = None) -> str:
+    """
+    Shared fail-closed tenant verification helper (A2 / INSA-GAP-02).
+    Requires signed gateway/service HMAC headers and binds transaction-local RLS context.
+    """
+    import uuid
+    from fastapi import HTTPException
+    from tenant_db import set_current_tenant
+
+    company_id = (
+        expected_company_id
+        or request.headers.get("x-company-id")
+        or request.headers.get("x-tenant-id")
+        or ""
+    ).strip()
+    auth_header = (request.headers.get("Authorization") or "").strip()
+
+    if auth_header == "Bearer demo-token":
+        is_local_dev = (
+            os.getenv("NODE_ENV", "").lower() == "development"
+            and os.getenv("ENABLE_DEMO_AUTH", "false").lower() == "true"
+        )
+        if not is_local_dev:
+            raise HTTPException(status_code=401, detail="Demo authentication is disabled")
+        demo_cid = "00000000-0000-0000-0000-000000000000"
+        set_current_tenant(demo_cid)
+        return demo_cid
+
+    if not company_id:
+        raise HTTPException(status_code=401, detail="x-company-id header required")
+    try:
+        normalized_cid = str(uuid.UUID(company_id))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid company_id UUID") from exc
+
+    verify_internal_request(request, expected_company_id=normalized_cid)
+    set_current_tenant(normalized_cid)
+    return normalized_cid
+
+
 def get_telephony_webhook_secret() -> str:
     secret = (
         os.getenv("TELEPHONY_WEBHOOK_SECRET")

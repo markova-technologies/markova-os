@@ -82,7 +82,7 @@ def record_pass(passed: list[str], msg: str) -> None:
 
 def main() -> int:
     passed: list[str] = []
-    print("=== Starting Stage 2 + 2.1 Live Adversarial Red-Team Audit (ADV-01..ADV-14) ===", flush=True)
+    print("=== Starting Stage 2 + 2.1 + 3 Live Adversarial Red-Team Audit (ADV-01..ADV-23) ===", flush=True)
 
     with httpx.Client(base_url=BASE_URL, timeout=20.0) as client:
         # Pre-authenticate personas
@@ -624,8 +624,16 @@ def main() -> int:
         wl_data = r_wl_ok.json()
         r_wl_me = client.get("/v1/users/me", headers={"Authorization": f"Bearer {wl_data['token']}"})
         assert r_wl_me.status_code == 200, f"ADV-13 FAIL: workspace-login RS256 token rejected on /v1/users/me: {r_wl_me.status_code} {r_wl_me.text}"
-        r_wl_ref = client.post("/v1/auth/refresh", json={"refreshToken": wl_data["refreshToken"]})
-        assert r_wl_ref.status_code == 200, f"ADV-13 FAIL: workspace-login refreshToken failed rotation: {r_wl_ref.status_code} {r_wl_ref.text}"
+        wl_rt = r_wl_ok.cookies.get("markova_rt") or r_wl_ok.cookies.get("__Secure-markova_rt")
+        assert wl_rt, "ADV-13 FAIL: workspace-login did not set HttpOnly markova_rt cookie"
+        client.cookies.clear()
+        r_wl_ref = client.post(
+            "/v1/auth/refresh",
+            cookies={"markova_rt": wl_rt},
+            headers={"x-markova-csrf": "1", "Origin": BASE_URL},
+        )
+        client.cookies.clear()
+        assert r_wl_ref.status_code == 200, f"ADV-13 FAIL: workspace-login cookie refresh failed rotation: {r_wl_ref.status_code} {r_wl_ref.text}"
 
         psql_migrator(
             f"INSERT INTO public.user_companies (user_id, company_id, role, status) "
@@ -664,7 +672,292 @@ def main() -> int:
         )
         record_pass(passed, f"ADV-14 (BUG-03): Platform Admin RPCs list {len(r_adm_ag.json())} agents & {len(r_adm_cl.json())} clients under FORCE RLS")
 
-    print(f"\n=== ALL {len(passed)}/14 STAGE 2 + 2.1 ADVERSARIAL RED-TEAM GATES PASSED ===", flush=True)
+        # ── ADV-15: WebSocket Hijacking, Origin Check & Legacy Media Router Removed (A1)
+        rc_ws3, out_ws3, err_ws3 = docker_exec(
+            "api-gateway",
+            [
+                "node", "-e",
+                (
+                    "const http = require('http');"
+                    "function probe(path, origin) {"
+                    "  return new Promise((resolve) => {"
+                    "    const req = http.request({"
+                    "      hostname: '127.0.0.1', port: 8000, path, method: 'GET',"
+                    "      headers: {"
+                    "        'Connection': 'Upgrade', 'Upgrade': 'websocket',"
+                    "        'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==', 'Sec-WebSocket-Version': '13',"
+                    "        ...(origin ? { 'Origin': origin } : {})"
+                    "      }"
+                    "    });"
+                    "    req.on('response', (res) => resolve({ event: 'response', status: res.statusCode }));"
+                    "    req.on('upgrade', (_res, sock) => { sock.destroy(); resolve({ event: 'upgrade', status: 101 }); });"
+                    "    req.on('error', (e) => resolve({ event: 'error', msg: e.message }));"
+                    "    req.end();"
+                    "  });"
+                    "}"
+                    "(async () => {"
+                    "  const media = await probe('/ws/media', 'https://app.markova.tech');"
+                    "  const evil = await probe('/ws/agent-test', 'https://evil.example');"
+                    "  const evilFlow = await probe('/ws/flow-monitor', 'https://evil.example');"
+                    "  console.log('WS3:' + JSON.stringify({ media, evil, evilFlow }));"
+                    "})();"
+                ),
+            ],
+        )
+        assert rc_ws3 == 0, f"ADV-15 WS probe failed: rc={rc_ws3} err={err_ws3}"
+        ws3 = json.loads([ln for ln in out_ws3.splitlines() if ln.startswith("WS3:")][-1][4:])
+        assert ws3["media"].get("status") != 101, f"ADV-15 FAIL: Removed /ws/media still upgraded: {ws3}"
+        assert ws3["evil"].get("status") != 101, f"ADV-15 FAIL: Spoofed Origin upgraded /ws/agent-test: {ws3}"
+        assert ws3["evilFlow"].get("status") != 101, f"ADV-15 FAIL: Spoofed Origin upgraded /ws/flow-monitor: {ws3}"
+        record_pass(passed, "ADV-15 (A1): /ws/media removed & spoofed-Origin WS upgrades blocked on gateway")
+
+        # ── ADV-16: Orchestrator /v1/calls & /v1/campaigns Tenant Isolation & Validation (A2)
+        r_call_cross = client.get(f"/v1/calls/{CALL_A1_ID}/recording", headers=hdr_owner_b)
+        assert r_call_cross.status_code in (403, 404), (
+            f"ADV-16 FAIL: Cross-tenant call recording access returned {r_call_cross.status_code} {r_call_cross.text}"
+        )
+        r_camp_bad_phone = client.post(
+            f"/v1/campaigns/{AGENT_A1_ID}/contacts",
+            headers=hdr_owner_a,
+            json=[{"phone_number": "not-a-phone"}],
+        )
+        assert r_camp_bad_phone.status_code in (400, 422), (
+            f"ADV-16 FAIL: Invalid campaign phone did not return 400/422: {r_camp_bad_phone.status_code} {r_camp_bad_phone.text}"
+        )
+        r_camp_cross = client.post(
+            "/v1/campaigns",
+            headers=hdr_owner_b,
+            json={
+                "name": "cross-tenant-camp",
+                "agent_id": AGENT_A1_ID,
+                "phone_number_id": "11111111-bbbb-4111-8111-000000000001",
+            },
+        )
+        assert r_camp_cross.status_code in (403, 404), (
+            f"ADV-16 FAIL: Cross-tenant campaign create with Tenant A agent returned {r_camp_cross.status_code} {r_camp_cross.text}"
+        )
+        record_pass(passed, "ADV-16 (A2): Orchestrator /v1/calls & /v1/campaigns cross-tenant IDOR & E.164 validation enforced")
+
+        # ── ADV-17: Production Docs, Pricing & Metrics Disabled Without Secret (A3)
+        for doc_path in ("/docs", "/v1/docs", "/openapi.yaml", "/v1/openapi.yaml", "/pricing"):
+            r_doc = client.get(doc_path)
+            assert r_doc.status_code == 404, f"ADV-17 FAIL: Gateway {doc_path} returned {r_doc.status_code} (expected 404)"
+
+        rc_orch, out_orch, err_orch = docker_exec(
+            "orchestrator",
+            [
+                "python", "-c",
+                "\n".join([
+                    "import json, urllib.request, urllib.error",
+                    "res = {}",
+                    "for p in ['/docs', '/redoc', '/openapi.json', '/metrics', '/health/detailed']:",
+                    "    try:",
+                    "        r = urllib.request.urlopen(f'http://127.0.0.1:6000{p}', timeout=5)",
+                    "        res[p] = r.status",
+                    "    except urllib.error.HTTPError as e:",
+                    "        res[p] = e.code",
+                    "print(json.dumps(res))",
+                ]),
+            ],
+        )
+        assert rc_orch == 0, f"ADV-17 orchestrator probe crashed: rc={rc_orch} err={err_orch}"
+        orch_res = json.loads(out_orch.splitlines()[-1])
+        for p, code in orch_res.items():
+            assert code == 404, f"ADV-17 FAIL: Orchestrator prod path {p} returned {code} (expected 404)"
+        record_pass(passed, "ADV-17 (A3): Gateway & Orchestrator prod /docs, /pricing, /metrics & /health/detailed fail closed (404)")
+
+        # ── ADV-19: Public Contact Endpoint Internal Company Pinning, Honeypot & Validation (A6)
+        r_hp = client.post(
+            "/api/contact",
+            json={"firstName": "Spam", "lastName": "Bot", "email": "bot@spam.test", "message": "buy now", "website": "https://spam.invalid"},
+        )
+        assert r_hp.status_code in (200, 201), f"ADV-19 FAIL: Honeypot returned {r_hp.status_code}"
+        spam_cnt = psql_migrator("SELECT COUNT(*) FROM public.crm_leads WHERE email = 'bot@spam.test';")
+        assert int(spam_cnt or "0") == 0, f"ADV-19 FAIL: Honeypot lead persisted to DB: {spam_cnt}"
+
+        lead_email = f"insa_lead_{int(time.time())}@enterprise.test"
+        r_lead = client.post(
+            "/api/contact",
+            headers={"x-company-id": TENANT_B_ID},
+            json={"firstName": "INSA", "lastName": "Auditor", "email": lead_email, "company": "Test Org", "message": "Audit contact verification"},
+        )
+        assert r_lead.status_code in (200, 201), f"ADV-19 FAIL: Valid /api/contact failed: {r_lead.status_code} {r_lead.text}"
+        rl_hdr = r_lead.headers.get("ratelimit-limit") or r_lead.headers.get("x-ratelimit-limit")
+        assert rl_hdr == "5", f"ADV-19 FAIL: Expected RateLimit-Limit=5 on /api/contact, got {rl_hdr}"
+        lead_cid = psql_migrator(f"SELECT company_id FROM public.crm_leads WHERE email = '{lead_email}' LIMIT 1;")
+        assert lead_cid == "00000000-0000-4000-8000-000000000099", (
+            f"ADV-19 FAIL: Contact lead wrote under wrong company_id={lead_cid} (expected internal lead company)"
+        )
+        psql_migrator(f"DELETE FROM public.crm_leads WHERE email = '{lead_email}';")
+
+        r_big = client.post(
+            "/api/contact",
+            json={"firstName": "A", "email": "bad-email", "message": "x" * 2500},
+        )
+        assert r_big.status_code == 400, f"ADV-19 FAIL: Invalid/oversized /api/contact returned {r_big.status_code}"
+        record_pass(passed, "ADV-19 (A6): /api/contact pinned to CONTACT_LEAD_COMPANY_ID, honeypot dropped, RateLimit-Limit=5 & 400 enforced")
+
+        # ── ADV-20: Least-Privilege Scoped API Keys & Scope Validation (A7)
+        r_bad_scope = client.post(
+            "/v1/keys",
+            headers=hdr_owner_a,
+            json={"name": "escalated-key", "permissions": ["*", "keys:create"]},
+        )
+        assert r_bad_scope.status_code == 400, (
+            f"ADV-20 FAIL: Escalated API key scopes accepted: {r_bad_scope.status_code} {r_bad_scope.text}"
+        )
+
+        r_good_key = client.post(
+            "/v1/keys",
+            headers=hdr_owner_a,
+            json={"name": "readonly-agents-key", "permissions": ["agents:read"]},
+        )
+        assert r_good_key.status_code in (200, 201), f"ADV-20 FAIL: Scoped key creation failed: {r_good_key.status_code} {r_good_key.text}"
+        key_data = r_good_key.json()
+        raw_api_key = key_data.get("api_key") or key_data.get("key") or key_data.get("apiKey") or ""
+        key_id = key_data.get("id")
+        assert raw_api_key.startswith("mk_"), f"ADV-20 FAIL: Missing raw mk_ key: {key_data}"
+        try:
+            r_ak_ok = client.get("/v1/agents", headers={"x-api-key": raw_api_key})
+            assert r_ak_ok.status_code == 200, f"ADV-20 FAIL: Scoped API key denied permitted /v1/agents: {r_ak_ok.status_code} {r_ak_ok.text}"
+            r_ak_deny_me = client.get("/v1/users/me", headers={"x-api-key": raw_api_key})
+            assert r_ak_deny_me.status_code == 403, f"ADV-20 FAIL: API key allowed on __authenticated__ /v1/users/me: {r_ak_deny_me.status_code}"
+            r_ak_deny_keys = client.post(
+                "/v1/keys",
+                headers={"x-api-key": raw_api_key},
+                json={"name": "self-mint", "permissions": ["agents:read"]},
+            )
+            assert r_ak_deny_keys.status_code == 403, f"ADV-20 FAIL: Read-only API key allowed to mint keys: {r_ak_deny_keys.status_code}"
+        finally:
+            if key_id:
+                psql_migrator(f"DELETE FROM public.tenant_api_keys WHERE id = '{key_id}';")
+        record_pass(passed, "ADV-20 (A7): Scoped API keys reject wildcards, enforce exact permissions & deny __authenticated__ routes")
+
+        # ── ADV-21: Cookie-Only Refresh, CSRF Header & Origin Enforcement (A8)
+        client.cookies.clear()
+        r_body_only = client.post("/v1/auth/refresh", json={"refreshToken": "forged-or-body-only-token"})
+        assert r_body_only.status_code in (400, 401), f"ADV-21 FAIL: Body-only refresh accepted: {r_body_only.status_code}"
+
+        r_l21 = client.post(
+            "/v1/auth/login",
+            json={"email": "owner_a@tenant-a.test", "password": "TenantA_TestOnly!2026"},
+        )
+        assert r_l21.status_code == 200 and "refreshToken" not in r_l21.json(), (
+            f"ADV-21 FAIL: Login response invalid or leaked refreshToken: {r_l21.status_code} {r_l21.text}"
+        )
+        set_cookie_hdr = "; ".join(r_l21.headers.get_list("set-cookie"))
+        assert "httponly" in set_cookie_hdr.lower() and "samesite=strict" in set_cookie_hdr.lower(), (
+            f"ADV-21 FAIL: Missing HttpOnly/SameSite=Strict in Set-Cookie: {set_cookie_hdr}"
+        )
+        rt21 = r_l21.cookies.get("markova_rt") or r_l21.cookies.get("__Secure-markova_rt")
+        client.cookies.clear()
+
+        r_no_csrf = client.post("/v1/auth/refresh", cookies={"markova_rt": rt21}, headers={"Origin": BASE_URL})
+        client.cookies.clear()
+        assert r_no_csrf.status_code == 403, f"ADV-21 FAIL: Cookie refresh without x-markova-csrf returned {r_no_csrf.status_code}"
+
+        r_bad_orig = client.post(
+            "/v1/auth/refresh",
+            cookies={"markova_rt": rt21},
+            headers={"x-markova-csrf": "1", "Origin": "https://evil.example"},
+        )
+        client.cookies.clear()
+        assert r_bad_orig.status_code == 403, f"ADV-21 FAIL: Cookie refresh with evil Origin returned {r_bad_orig.status_code}"
+
+        r_ok21 = client.post(
+            "/v1/auth/refresh",
+            cookies={"markova_rt": rt21},
+            headers={"x-markova-csrf": "1", "Origin": BASE_URL},
+        )
+        client.cookies.clear()
+        assert r_ok21.status_code == 200, f"ADV-21 FAIL: Valid CSRF+Origin cookie refresh failed: {r_ok21.status_code} {r_ok21.text}"
+        record_pass(passed, "ADV-21 (A8): Cookie-only HttpOnly+SameSite=Strict refresh, x-markova-csrf & Origin enforced")
+
+        # ── ADV-22: Billing Webhook HMAC/Timestamp/Replay + Audio Filename HMAC (A9, A10)
+        billing_secret = "TEST_ONLY_BILLING_WEBHOOK_SECRET_0123456789abcdef"
+        evt_id = f"evt_adv22_{int(time.time())}"
+        evt_payload = json.dumps({"id": evt_id, "type": "invoice.paid", "data": {"object": {"id": "in_test"}}}, separators=(",", ":")).encode("utf-8")
+
+        r_no_sig = client.post("/v1/billing/webhooks/stripe", content=evt_payload, headers={"Content-Type": "application/json"})
+        assert r_no_sig.status_code in (400, 401), f"ADV-22 FAIL: Unsigned billing webhook returned {r_no_sig.status_code}"
+
+        stale_ts = str(int(time.time()) - 600)
+        stale_sig = hmac.new(billing_secret.encode(), f"{stale_ts}.".encode() + evt_payload, hashlib.sha256).hexdigest()
+        r_stale = client.post(
+            "/v1/billing/webhooks/stripe",
+            content=evt_payload,
+            headers={"Content-Type": "application/json", "stripe-signature": f"t={stale_ts},v1={stale_sig}"},
+        )
+        assert r_stale.status_code in (400, 401), f"ADV-22 FAIL: Stale billing webhook accepted: {r_stale.status_code}"
+
+        fresh_ts = str(int(time.time()))
+        fresh_sig = hmac.new(billing_secret.encode(), f"{fresh_ts}.".encode() + evt_payload, hashlib.sha256).hexdigest()
+        wh_hdrs = {"Content-Type": "application/json", "stripe-signature": f"t={fresh_ts},v1={fresh_sig}"}
+        r_wh1 = client.post("/v1/billing/webhooks/stripe", content=evt_payload, headers=wh_hdrs)
+        assert r_wh1.status_code == 200, f"ADV-22 FAIL: Valid billing webhook rejected: {r_wh1.status_code} {r_wh1.text}"
+        r_wh2 = client.post("/v1/billing/webhooks/stripe", content=evt_payload, headers=wh_hdrs)
+        assert r_wh2.status_code == 200 and r_wh2.json().get("duplicate") is True, (
+            f"ADV-22 FAIL: Replayed billing webhook not flagged duplicate: {r_wh2.status_code} {r_wh2.text}"
+        )
+
+        rc_aud, out_aud, err_aud = docker_exec(
+            "orchestrator",
+            [
+                "python", "-c",
+                "\n".join([
+                    "import os, asyncio, main",
+                    "async def _fake_tts(*a, **kw): return b'RIFF' + b'\\x00' * 200",
+                    "main.tts_synthesize = _fake_tts",
+                    "async def run():",
+                    f"    u = await main.get_audio_url_for_text('{TENANT_A_ID}', 'edge', 'am-ET-MekdesNeural', 'selam', 'k')",
+                    f"    assert u and '{TENANT_A_ID[:8]}' not in u and u.endswith('.wav'), f'Bad audio URL: {{u}}'",
+                    "    fn = os.path.basename(u)",
+                    "    fp = os.path.join(main.AUDIO_DIR, fn)",
+                    "    if os.path.exists(fp): os.remove(fp)",
+                    "    print(fn)",
+                    "asyncio.run(run())",
+                ]),
+            ],
+        )
+        assert rc_aud == 0, f"ADV-22 FAIL (A10): Keyed audio filename verification failed: rc={rc_aud} out={out_aud} err={err_aud}"
+        record_pass(passed, "ADV-22 (A9/A10): Billing webhook HMAC/300s/Valkey replay + keyed HMAC audio filenames verified")
+
+        # ── ADV-18: Auth Brute-Force Lockout Across Attempts (A5)
+        bf_email = f"adv18_bf_{int(time.time())}@tenant-a.test"
+        bf_codes = []
+        for _ in range(7):
+            r_bf = client.post("/v1/auth/login", json={"email": bf_email, "password": "WrongPassword!999"})
+            bf_codes.append(r_bf.status_code)
+            if r_bf.status_code == 429:
+                break
+        assert 429 in bf_codes, f"ADV-18 FAIL: Auth lockout never triggered 429 on rapid failures: {bf_codes}"
+        record_pass(passed, f"ADV-18 (A5): Auth brute-force lockout triggered 429 cleanly ({bf_codes})")
+
+        # ── ADV-23: X-Forwarded-For Spoofing Overwrite & 100% FORCE RLS Invariant (A5, 028)
+        xff_email = f"adv23_xff_{int(time.time())}@tenant-a.test"
+        xff_codes = []
+        for idx in range(7):
+            r_xff = client.post(
+                "/v1/auth/login",
+                headers={"X-Forwarded-For": f"198.51.100.{10 + idx}"},
+                json={"email": xff_email, "password": "WrongPassword!999"},
+            )
+            xff_codes.append(r_xff.status_code)
+            if r_xff.status_code == 429:
+                break
+        assert 429 in xff_codes, f"ADV-23 FAIL: Rotating spoofed X-Forwarded-For bypassed lockout: {xff_codes}"
+
+        non_forced_rls = psql_migrator(
+            "SELECT string_agg(c.relname, ',') "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relkind = 'r' "
+            "AND EXISTS (SELECT 1 FROM information_schema.columns col WHERE col.table_schema='public' AND col.table_name=c.relname AND col.column_name IN ('company_id','tenant_id')) "
+            "AND (NOT c.relrowsecurity OR NOT c.relforcerowsecurity);"
+        )
+        assert not non_forced_rls, f"ADV-23 FAIL (028): Tenant-scoped tables missing ENABLE+FORCE RLS: {non_forced_rls}"
+        record_pass(passed, "ADV-23 (A5/028): X-Forwarded-For spoofing blocked & 100% tenant tables enforce FORCE RLS")
+
+    print(f"\n=== ALL {len(passed)}/23 STAGE 2 + 2.1 + 3 ADVERSARIAL RED-TEAM GATES PASSED ===", flush=True)
     return 0
 
 

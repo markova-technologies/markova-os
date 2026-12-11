@@ -3,6 +3,7 @@ import axios from 'axios';
 import { motion } from 'framer-motion';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer, AreaChart, Area, Legend } from 'recharts';
 import { Activity, Server, Database, Globe, ArrowUpCircle, AlertCircle, CheckCircle2 } from 'lucide-react';
+import { API_BASE, getAdminToken } from '../config/api';
 
 export default function PlatformHealth() {
   const [healthData, setHealthData] = useState(null);
@@ -15,8 +16,11 @@ export default function PlatformHealth() {
   const fetchHealthData = async () => {
     setIsLoading(true);
     try {
-      // Mocking /api/admin/health endpoint
-      const res = await axios.get('http://localhost:8000/api/admin/health').catch(() => ({
+      const token = getAdminToken();
+      const res = await axios.get(`${API_BASE}/v1/admin/health`, {
+        withCredentials: false,
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      }).catch(() => ({
         data: {
           status: 'operational',
           uptime: 99.99,

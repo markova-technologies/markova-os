@@ -366,7 +366,7 @@ export class AuthMiddleware implements NestMiddleware {
             tenantId: response.data.companyId,
             userId: 'api-key-auth',
             role: 'api',
-            permissions: response.data.permissions || ['*'],
+            permissions: Array.isArray(response.data.permissions) ? response.data.permissions : [],
             subscriptionPlan: response.data.plan || 'starter',
             environment: response.data.environment || (apiKey.startsWith('mk_live_') ? 'live' : 'test'),
             aud: 'markova-api',
@@ -533,10 +533,11 @@ export class AuthMiddleware implements NestMiddleware {
     if (tenantContext.impersonatorId) req.headers['x-impersonator-id'] = tenantContext.impersonatorId;
     req.headers['x-markova-env'] = tenantContext.environment || 'test';
 
-    // 6. Default-Deny Route Allowlist & RBAC Enforcement on BOTH /v1/* and legacy /api/* (P0-SEC-009 / RT-01 / SH-01 / SH-02)
+    // 6. Default-Deny Route Allowlist & RBAC Enforcement on BOTH /v1/* and legacy /api/* (P0-SEC-009 / RT-01 / SH-01 / SH-02 / INSA-GAP-07)
     // Quarantined, internal-only, or unmapped routes are denied with 403 for ALL tenant callers (including owner & API keys).
     const userRole = (tenantContext.role || '').toLowerCase();
-    const isOwner = userRole === 'owner' || tenantContext.permissions?.includes('*');
+    const isApiKey = userRole === 'api';
+    const isOwner = !isApiKey && (userRole === 'owner' || tenantContext.permissions?.includes('*'));
     const normalizedRbacPath = normalizePathForRbac(lowerPath);
 
     if (!isAdminProtectedPath && !normalizedRbacPath) {
@@ -570,7 +571,16 @@ export class AuthMiddleware implements NestMiddleware {
         });
       }
 
-      if (!isOwner && tenantContext.role !== 'api' && match.permission !== '__authenticated__') {
+      if (isApiKey && match.permission === '__authenticated__') {
+        return res.status(HttpStatus.FORBIDDEN).json({
+          error: 'Access Denied: API keys cannot access interactive user session endpoints',
+          requiredPermission: match.permission,
+          userRole: tenantContext.role,
+          requestId,
+        });
+      }
+
+      if (!isOwner && match.permission !== '__authenticated__') {
         const hasPerm = tenantContext.permissions && tenantContext.permissions.includes(match.permission);
         if (!hasPerm) {
           return res.status(HttpStatus.FORBIDDEN).json({

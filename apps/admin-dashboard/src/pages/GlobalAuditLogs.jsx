@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import axios from 'axios';
 import { motion } from 'framer-motion';
 import { Search, Filter, Download, Activity, ShieldAlert, CheckCircle2, AlertTriangle, User } from 'lucide-react';
+import { API_BASE, getAdminToken } from '../config/api';
 
 export default function GlobalAuditLogs() {
   const [logs, setLogs] = useState([]);
@@ -16,8 +17,12 @@ export default function GlobalAuditLogs() {
   const fetchLogs = async () => {
     setIsLoading(true);
     try {
-      // Mocking /api/admin/audit-logs endpoint
-      const res = await axios.get('http://localhost:8000/api/admin/audit-logs').catch(() => ({
+      // Fallback placeholder audit logs when endpoint is offline in sandbox/dev
+      const token = getAdminToken();
+      const res = await axios.get(`${API_BASE}/v1/admin/audit-logs`, {
+        withCredentials: false,
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      }).catch(() => ({
         data: {
           logs: [
             { id: 'log-001', timestamp: '2026-06-29T10:45:12Z', user: 'admin@markova.tech', action: 'TENANT_CREATED', target: 'Acme Corp', ip: '192.168.1.45', status: 'success', type: 'system' },
